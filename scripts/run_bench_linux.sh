@@ -30,7 +30,28 @@ if ! command -v vulkaninfo >/dev/null 2>&1; then
     elif command -v dnf >/dev/null 2>&1; then
         sudo dnf install -y vulkan-loader vulkan-tools
     elif command -v pacman >/dev/null 2>&1; then
-        sudo pacman -Sy --noconfirm vulkan-icd-loader vulkan-tools
+        # Arch: the loader + tools alone are not enough, unlike Ubuntu/Fedora --
+        # you also need the GPU-vendor-specific Vulkan ICD package, which a
+        # minimal Arch install usually doesn't pull in automatically. Guess it
+        # from lspci. And never run `pacman -Sy` without `-u`: partial upgrades
+        # (syncing the database without upgrading the whole system) are
+        # explicitly unsupported on Arch and can break dependency resolution.
+        PKGS=(vulkan-icd-loader vulkan-tools)
+        GPU_INFO=""
+        if command -v lspci >/dev/null 2>&1; then
+            GPU_INFO=$(lspci | grep -iE "vga|3d|display" || true)
+        fi
+        echo "Detected GPU(s):"
+        echo "${GPU_INFO:-"  (lspci not available -- install pciutils to auto-detect, or install the right ICD package yourself: vulkan-radeon for AMD, vulkan-intel for Intel, nvidia-utils for NVIDIA with the proprietary driver)"}"
+        # `|| true` on each: under `set -e`, a standalone `grep && cmd` line
+        # exits the whole script the moment grep doesn't match (e.g. an AMD
+        # box fails the nvidia check) -- not what we want, since these are
+        # just optional additions to PKGS, not a hard requirement.
+        echo "$GPU_INFO" | grep -qi nvidia && PKGS+=(nvidia-utils) || true
+        echo "$GPU_INFO" | grep -qi amd     && PKGS+=(vulkan-radeon) || true
+        echo "$GPU_INFO" | grep -qi intel   && PKGS+=(vulkan-intel) || true
+        echo "Installing (full sync+upgrade, as pacman requires): ${PKGS[*]}"
+        sudo pacman -Syu --noconfirm --needed "${PKGS[@]}"
     else
         echo "Unrecognized package manager. Install a Vulkan loader + vulkan-tools"
         echo "(or vulkaninfo) manually, then re-run this script."
