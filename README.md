@@ -216,6 +216,13 @@ cargo run --release -- --bench
 ```
 
 It writes `benchmark_results.csv` (step time, build time, memory per method and particle count)
-and `benchmark_accuracy.csv` (agreement with the naive baseline). The initial particle jitter is
-seeded, so runs start from the same state. The LaTeX paper in `paper/` reports these results
+and `benchmark_accuracy.csv` (agreement with the naive baseline). Both the timing and accuracy
+studies pool three independently seeded repetitions (not just one run) for real run-to-run
+statistics, not only step-to-step noise. The LaTeX paper in `paper/` reports these results
 (`cd paper && latexmk -pdf paper.tex`).
+
+All numbers in the paper are from one Apple M2 — a second GPU/vendor/OS datapoint is explicitly
+called out as missing. `scripts/run_bench_linux.sh` sets up and runs this same benchmark on a
+fresh Linux machine (checks for a working Vulkan driver first, installs Rust if needed, clones
+the repo, builds, runs `--bench`, and tells you exactly what to send back). It's unmodified from
+what runs on macOS — `wgpu`'s `Backends::PRIMARY` picks Vulkan on Linux, Metal here, automatically.
