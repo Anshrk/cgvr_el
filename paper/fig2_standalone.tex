@@ -1,0 +1,32 @@
+\documentclass{article}
+\usepackage{tikz}
+\pagestyle{empty}
+\usepackage[paperwidth=50cm,paperheight=30cm,margin=0pt]{geometry}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.16}
+\begin{document}
+\begin{tikzpicture}
+\begin{axis}[
+  width=8.5cm, height=6.2cm,
+  xmode=log, ymode=log,
+  xlabel={Particles}, ylabel={Step time (ms)},
+  xtick={4004,19404,98952}, xticklabels={4k,19k,99k},
+  legend pos=north west, legend cell align=left, legend style={font=\scriptsize},
+  grid=both, minor grid style={gray!10}, major grid style={gray!30},
+  every axis plot/.append style={thick, mark size=2.2pt}
+]
+\addplot[red, mark=square*, error bars/.cd, y dir=both, y explicit]
+coordinates {(4004,15.57)+-(0,0.76) (7488,34.54)+-(0,0.49) (19404,224.09)+-(0,4.16) (35046,929.60)+-(0,119.58)};
+\addlegendentry{M1 naive}
+\addplot[blue, mark=*, error bars/.cd, y dir=both, y explicit]
+coordinates {(4004,3.42)+-(0,0.49) (7488,4.18)+-(0,0.35) (19404,9.63)+-(0,1.48) (35046,16.18)+-(0,0.88) (45240,20.22)+-(0,1.79) (98952,47.77)+-(0,3.87)};
+\addlegendentry{M2 bitonic}
+\addplot[green!50!black, mark=triangle*, error bars/.cd, y dir=both, y explicit]
+coordinates {(4004,3.11)+-(0,0.23) (7488,3.92)+-(0,0.25) (19404,7.68)+-(0,0.67) (35046,14.16)+-(0,0.89) (45240,20.03)+-(0,1.51) (98952,42.27)+-(0,3.47)};
+\addlegendentry{M3 counting}
+\addplot[orange!90!black, mark=diamond*, error bars/.cd, y dir=both, y explicit]
+coordinates {(4004,2.71)+-(0,0.35) (7488,3.05)+-(0,0.16) (19404,5.10)+-(0,0.28) (35046,8.41)+-(0,0.45) (45240,11.38)+-(0,0.67) (98952,22.13)+-(0,1.55)};
+\addlegendentry{M4 counting + reorder}
+\end{axis}
+\end{tikzpicture}
+\end{document}

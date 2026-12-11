@@ -1,8 +1,13 @@
-% IEEE Access-style paper. Built on IEEEtran (journal mode), which is what the
-% official ieeeaccess.cls extends. To switch to the official class, download
-% ieeeaccess.cls from the IEEE Access author kit and replace the \documentclass
-% line and the title/author/abstract front matter as noted below.
-\documentclass[journal]{IEEEtran}
+% IEEE Access paper, built on the official ieeeaccess.cls (IEEE Access author
+% kit, https://ieeeaccess.ieee.org/authors/preparing-your-article/), which
+% extends IEEEtran. \history and \doi are placeholders IEEE production fills
+% in after acceptance.
+% The three diagram/plot figures are pre-rendered PDFs (fig*_standalone_cropped.pdf,
+% built from fig*_standalone.tex via a separate article+tikz/pgfplots pass) rather
+% than inline tikz/pgfplots here, because ieeeaccess.cls's default lineno option
+% breaks pgfmath's \ifnum parsing -- this keeps line numbers available to reviewers
+% without needing tikz/pgfplots in the main document at all.
+\documentclass{ieeeaccess}
 
 \usepackage{cite}
 \usepackage{amsmath,amssymb,amsfonts}
@@ -11,26 +16,28 @@
 \usepackage{xcolor}
 \usepackage{booktabs}
 \usepackage{array}
-\usepackage{tikz}
-\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
-\usepackage{pgfplots}
-\pgfplotsset{compat=1.16}
-\usepackage[hidelinks]{hyperref}
+% hyperref is loaded by ieeeaccess.cls itself (hidelinks, no bookmarks);
+% loading it again here would double-load it with different options.
 
 \def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
     T\kern-.1667em\lower.7ex\hbox{E}\kern-.125em X}}
 
 \begin{document}
+\history{Date of publication xxxx 00, 0000, date of current version xxxx 00, 0000.}
+\doi{10.1109/ACCESS.2024.0000000}
 
 \title{Comparative Study of Four GPU Neighbour-Search Strategies for Real-Time SPH Dam-Break Simulation with Two-Way Debris Coupling}
 
-\author{\IEEEauthorblockN{Ansh Ravi Kashyap, Ashwin Nagendra Bhat, and Avyay Bhat}\\
-\IEEEauthorblockA{Department of Computer Science and Engineering, RV College of Engineering, Bengaluru, India\\
-Corresponding author: Ansh Ravi Kashyap (email TODO -- fill in before submission)}}
+\author{\uppercase{Ansh Ravi Kashyap}\authorrefmark{1},
+\uppercase{Ashwin Nagendra Bhat}\authorrefmark{1}, and
+\uppercase{Avyay Bhat}\authorrefmark{1}}
 
-\markboth{IEEE Access Style Manuscript}{Kashyap \emph{et al.}: Comparison of GPU Neighbour Search for SPH Dam-Break Simulation}
+\address[1]{Department of Computer Science and Engineering, RV College of Engineering, Bengaluru, India}
 
-\maketitle
+\corresp{Corresponding author: Ansh Ravi Kashyap (e-mail: TODO -- fill in before submission).}
+
+\markboth{Kashyap \headeretal: Comparison of GPU Neighbour Search for SPH Dam-Break Simulation}
+{Kashyap \headeretal: Comparison of GPU Neighbour Search for SPH Dam-Break Simulation}
 
 \begin{abstract}
 Smoothed Particle Hydrodynamics (SPH) can drive interactive flood simulation,
@@ -64,10 +71,14 @@ only these two devices, and the model is not validated against experimental
 dam-break data.
 \end{abstract}
 
-\begin{IEEEkeywords}
+\begin{keywords}
 Smoothed particle hydrodynamics, GPU computing, spatial hashing, fluid--structure
 interaction, screen-space fluid rendering, flood simulation, real-time graphics.
-\end{IEEEkeywords}
+\end{keywords}
+
+\titlepgskip=-21pt
+
+\maketitle
 
 \section{Introduction}
 \IEEEPARstart{F}{lood} events such as dam failures are difficult to communicate
@@ -129,7 +140,17 @@ interactive graphics by M\"uller \emph{et al.}\ \cite{muller2003}, whose kernel
 set (poly6, spiky, viscosity) we use. Becker and Teschner \cite{becker2007}
 studied weakly compressible SPH (WCSPH) for free-surface flows, and
 Ihmsen \emph{et al.}\ \cite{ihmsen2014} survey the field, including incompressible
-variants that permit larger time steps at higher per-step cost.
+variants that permit larger time steps at higher per-step cost; Koschier
+\emph{et al.}\ \cite{koschier2022} update that survey with incompressibility
+solvers, boundary handling, and machine-learning-assisted SPH.
+
+Production-grade open-source SPH frameworks exist for exactly this kind of
+free-surface problem: Dom\'inguez \emph{et al.}\ \cite{dominguez2022} describe
+DualSPHysics, a widely used CPU/GPU SPH solver aimed at coastal and
+multiphysics engineering problems rather than our interactive, portable,
+compute-shader setting; we are not aware of a published study using it, or a
+comparable framework, to isolate neighbour-search build algorithm from data
+layout the way we do here.
 
 GPU SPH was explored by Harada \emph{et al.}\ \cite{harada2007}. Green
 \cite{green2010} popularised the sorted uniform grid for GPU particle systems:
@@ -311,43 +332,12 @@ partially updated neighbour.
 
 \begin{figure*}[t]
 \centering
-\resizebox{0.95\textwidth}{!}{%
-\begin{tikzpicture}[
-  box/.style={draw, rounded corners=2pt, minimum height=8mm, minimum width=22mm, align=center, font=\footnotesize, fill=blue!7},
-  gbox/.style={box, fill=green!10},
-  cbox/.style={box, fill=orange!14},
-  vbox/.style={box, fill=purple!10},
-  arr/.style={-{Stealth[length=2mm]}, thick},
-  lab/.style={font=\scriptsize\itshape}
-]
-% --- Row 1: simulation substep ---
-\node[vbox] (build) {Neighbour build\\M2: hash+bitonic+bounds\\M3/M4: count+scan+scatter};
-\node[vbox, right=6mm of build, minimum width=18mm] (reorder) {Gather\\(M4 only)};
-\node[box, right=6mm of reorder] (dens) {Density /\\pressure};
-\node[box, right=6mm of dens] (force) {Forces +\\integrate};
-\node[box, right=6mm of force] (coll) {Barricade /\\debris collision};
-\node[box, right=6mm of coll, fill=orange!14] (accum) {Atomic impulse\\accumulation};
-\draw[arr] (build)--(reorder); \draw[arr] (reorder)--(dens);
-\draw[arr] (dens)--(force); \draw[arr] (force)--(coll); \draw[arr] (coll)--(accum);
-\node[lab, above=1mm of $(build.north)!0.5!(accum.north)$] {GPU compute, repeated for each substep (M1 skips the build; purple = what differs between methods)};
-% --- Row 2: per-frame ---
-\node[cbox, below=11mm of accum] (read) {Read-back\\(per frame)};
-\node[cbox, left=6mm of read] (cpu) {CPU rigid\\integration};
-\node[cbox, left=6mm of cpu] (dmg) {Peak force /\\damage state};
-\draw[arr] (accum)--(read); \draw[arr] (read)--(cpu); \draw[arr] (cpu)--(dmg);
-\draw[arr, dashed] (cpu.south) -- ++(0,-6mm) -| node[lab, pos=0.25, below] {upload debris array} (build.south);
-% --- Row 3: rendering ---
-\node[gbox, below=21mm of build] (splat) {Depth\\splat};
-\node[gbox, right=6mm of splat] (blur) {Bilateral blur\\(H, then V)};
-\node[gbox, right=6mm of blur] (norm) {Normal\\reconstruction};
-\node[gbox, right=6mm of norm] (shade) {Refraction +\\Fresnel shading};
-\node[gbox, right=6mm of shade] (ui) {Vorticity overlay\\+ UI};
-\draw[arr] (splat)--(blur); \draw[arr] (blur)--(norm); \draw[arr] (norm)--(shade); \draw[arr] (shade)--(ui);
-\node[lab, below=1mm of $(splat.south)!0.5!(ui.south)$] {Screen-space fluid rendering (render passes)};
-\end{tikzpicture}}
+\includegraphics[width=0.95\textwidth]{fig1_standalone_cropped.pdf}
 \caption{System overview. Top: GPU compute substep; the purple stages are the
 part that differs between the four methods under study. Middle: per-frame
-fluid$\to$debris coupling (orange). Bottom: screen-space rendering (green).}
+fluid$\to$debris coupling (orange); the dashed arrow is the updated debris
+array being uploaded back for the next frame's build step. Bottom:
+screen-space rendering (green).}
 \label{fig:pipeline}
 \end{figure*}
 
@@ -499,18 +489,13 @@ theoretical 2 because fixed per-step overheads dominate at small $n$), 0.83 for 
 0.83 for M3, and 0.67 for M4. These are fitted over six points (four for M1) and
 describe this range, not asymptotic behaviour. The ordering M4 $<$ M3 $\le$ M2 in
 step time holds at every size. At 98{,}952 particles M4 sustains 45.2 steps/s
-(about 362 substeps/s), M3 23.7 steps/s and M2 20.9 steps/s. Run-to-run variance
-(now measured honestly, from three independently seeded repetitions rather than
-one) is larger than our earlier single-seed pass suggested: the standard deviation
-is 5--15\% of the mean for the grid methods, and for M1 it is as low as 1.4\% at
-7{,}488 particles but spikes to 12.9\% at 35{,}046 --- comparable in size to some of
-the finer distinctions we draw below (Section~\ref{sec:disc}), though still far
-smaller than the order-of-magnitude M4 advantage at large $n$. Absolute step times
-here also run $\sim$20--30\% higher across the board than our original single-seed
-pass; we did not isolate the cause, but sustained thermal throttling over the
-three-times-longer combined sweep on a laptop chassis is the likely explanation,
-and it would affect all four methods roughly equally rather than change the
-comparative conclusions below.
+(about 362 substeps/s), M3 23.7 steps/s and M2 20.9 steps/s. Run-to-run
+variance, measured from three independently seeded repetitions rather than a
+single run, is non-trivial: the standard deviation is 5--15\% of the mean for
+the grid methods, and for M1 it is as low as 1.4\% at 7{,}488 particles but
+spikes to 12.9\% at 35{,}046 --- comparable in size to some of the finer
+distinctions we draw below (Section~\ref{sec:disc}), though still far smaller
+than the order-of-magnitude M4 advantage at large $n$.
 
 \begin{table*}[t]
 \caption{Mean step time $\pm$ standard deviation, pooled over 120 timed steps (3
@@ -534,30 +519,7 @@ Particles & M1 naive & M2 bitonic & M3 counting & M4 count+reorder & M2/M1 & M4/
 
 \begin{figure}[t]
 \centering
-\begin{tikzpicture}
-\begin{axis}[
-  width=0.98\columnwidth, height=6.2cm,
-  xmode=log, ymode=log,
-  xlabel={Particles}, ylabel={Step time (ms)},
-  xtick={4004,19404,98952}, xticklabels={4k,19k,99k},
-  legend pos=north west, legend cell align=left, legend style={font=\scriptsize},
-  grid=both, minor grid style={gray!10}, major grid style={gray!30},
-  every axis plot/.append style={thick, mark size=2.2pt}
-]
-\addplot[red, mark=square*, error bars/.cd, y dir=both, y explicit]
-coordinates {(4004,15.57)+-(0,0.76) (7488,34.54)+-(0,0.49) (19404,224.09)+-(0,4.16) (35046,929.60)+-(0,119.58)};
-\addlegendentry{M1 naive}
-\addplot[blue, mark=*, error bars/.cd, y dir=both, y explicit]
-coordinates {(4004,3.42)+-(0,0.49) (7488,4.18)+-(0,0.35) (19404,9.63)+-(0,1.48) (35046,16.18)+-(0,0.88) (45240,20.22)+-(0,1.79) (98952,47.77)+-(0,3.87)};
-\addlegendentry{M2 bitonic}
-\addplot[green!50!black, mark=triangle*, error bars/.cd, y dir=both, y explicit]
-coordinates {(4004,3.11)+-(0,0.23) (7488,3.92)+-(0,0.25) (19404,7.68)+-(0,0.67) (35046,14.16)+-(0,0.89) (45240,20.03)+-(0,1.51) (98952,42.27)+-(0,3.47)};
-\addlegendentry{M3 counting}
-\addplot[orange!90!black, mark=diamond*, error bars/.cd, y dir=both, y explicit]
-coordinates {(4004,2.71)+-(0,0.35) (7488,3.05)+-(0,0.16) (19404,5.10)+-(0,0.28) (35046,8.41)+-(0,0.45) (45240,11.38)+-(0,0.67) (98952,22.13)+-(0,1.55)};
-\addlegendentry{M4 counting + reorder}
-\end{axis}
-\end{tikzpicture}
+\includegraphics[width=0.98\columnwidth]{fig2_standalone_cropped.pdf}
 \caption{Step time (8 substeps) versus particle count, log--log, with
 $\pm 1$ standard deviation error bars pooled over three seeded repetitions.
 M1 was not run above 35{,}046 particles; its error bar there (119.58\,ms,
@@ -592,22 +554,7 @@ Particles & Method & Build & Physics & Build share \\
 
 \begin{figure}[t]
 \centering
-\begin{tikzpicture}
-\begin{axis}[
-  ybar stacked, width=0.98\columnwidth, height=5.6cm, bar width=11pt,
-  ylabel={Time per step (ms)},
-  symbolic x coords={a1,a2,a3,gap,b1,b2,b3},
-  xtick={a1,a2,a3,b1,b2,b3},
-  xticklabels={M2,M3,M4,M2,M3,M4},
-  enlarge x limits=0.1,
-  legend style={at={(0.02,0.98)},anchor=north west,font=\scriptsize},
-  ymajorgrids, major grid style={gray!30}, ymin=0
-]
-\addplot[fill=purple!45] coordinates {(a1,3.09) (a2,1.78) (a3,1.91) (b1,9.54) (b2,6.20) (b3,6.74)};
-\addplot[fill=blue!35] coordinates {(a1,6.54) (a2,5.90) (a3,3.19) (b1,38.22) (b2,36.07) (b3,15.40)};
-\legend{Neighbour build, Density + force}
-\end{axis}
-\end{tikzpicture}
+\includegraphics[width=0.98\columnwidth]{fig3_standalone_cropped.pdf}
 \caption{Build versus physics time per step for the three grid methods:
 left group 19{,}404 particles, right group 98{,}952 particles.}
 \label{fig:split}
@@ -680,9 +627,9 @@ aggregates are identical to the reported digits for all four methods; at
 7{,}488 particles the picture is the same. Checking every individual seed rather
 than only the seed-averaged values, the largest relative deviation we observed in
 any aggregate statistic, at either particle count, is 0.63\% (front position, one
-seed, 19{,}404 particles) --- close to, but somewhat larger than, the 0.5\% figure
-from our original single-seed pass, which is itself a useful reminder that a
-single run can understate this kind of agreement bound.
+seed, 19{,}404 particles) --- somewhat larger than the seed-averaged figures above,
+a reminder that averaging across seeds can understate the worst case for any
+single run.
 
 Per-particle trajectories are a different matter. The RMS position difference to M1
 is at most $1.1\times10^{-5}$\,m at step 50 but reaches, averaged over three seeds,
@@ -733,16 +680,20 @@ Metal --- the only source change between platforms is which native backend
 
 \begin{table*}[t]
 \caption{Mean step time $\pm$ standard deviation on a second GPU (NVIDIA RTX
-3050 Laptop, Vulkan, Arch Linux), same protocol as Table~\ref{tab:bench}.}
+3050 Laptop, Vulkan, Arch Linux), same protocol as Table~\ref{tab:bench}, all
+six sizes. Speed-up columns are relative to M1 (naive) where run.}
 \label{tab:crosshw}
 \centering
-\begin{tabular}{@{}rrrrr@{}}
+\begin{tabular}{@{}rrrrrrrr@{}}
 \toprule
-Particles & M1 naive & M2 bitonic & M3 counting & M4 count+reorder \\
+Particles & M1 naive & M2 bitonic & M3 counting & M4 count+reorder & M2/M1 & M4/M1 & M2$\div$M4 \\
 \midrule
-4{,}004  & 13.94 $\pm$ 0.16 & 7.84 $\pm$ 0.27 & 4.77 $\pm$ 0.44 & 4.48 $\pm$ 0.27 \\
-19{,}404 & 111.44 $\pm$ 0.56 & 12.91 $\pm$ 0.71 & 6.38 $\pm$ 0.46 & 5.40 $\pm$ 0.23 \\
-98{,}952 & --- & 33.81 $\pm$ 1.34 & 25.68 $\pm$ 1.36 & 12.29 $\pm$ 0.38 \\
+4{,}004  & 13.94 $\pm$ 0.16 & 7.84 $\pm$ 0.27 & 4.77 $\pm$ 0.44 & 4.48 $\pm$ 0.27 & 1.8$\times$ & 3.1$\times$ & 1.75$\times$ \\
+7{,}488  & 25.34 $\pm$ 0.13 & 8.91 $\pm$ 0.28 & 5.11 $\pm$ 0.55 & 4.54 $\pm$ 0.18 & 2.8$\times$ & 5.6$\times$ & 1.96$\times$ \\
+19{,}404 & 111.44 $\pm$ 0.56 & 12.91 $\pm$ 0.71 & 6.38 $\pm$ 0.46 & 5.40 $\pm$ 0.23 & 8.6$\times$ & 20.6$\times$ & 2.39$\times$ \\
+35{,}046 & 388.62 $\pm$ 0.89 & 17.14 $\pm$ 0.34 & 9.01 $\pm$ 0.31 & 7.11 $\pm$ 0.22 & 22.7$\times$ & 54.6$\times$ & 2.41$\times$ \\
+45{,}240 & --- & 18.33 $\pm$ 0.69 & 10.76 $\pm$ 0.51 & 7.76 $\pm$ 0.29 & --- & --- & 2.36$\times$ \\
+98{,}952 & --- & 33.81 $\pm$ 1.34 & 25.68 $\pm$ 1.36 & 12.29 $\pm$ 0.38 & --- & --- & 2.75$\times$ \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -783,10 +734,9 @@ takes close to a second per step, around 1 step per second, with run-to-run
 variance (a std.\ dev.\ of 120\,ms on a 930\,ms mean) large enough on its own to be
 a usability problem, independent of the mean cost. \emph{Between M2 and M3}, the
 counting sort is the better build algorithm and cheaper to dispatch (6 versus up to
-153 passes), but the resulting overall step-time gain is modest and, with honest
-repeated-run statistics, noisier than a single run suggests: 1.01--1.25$\times$
-across our six sizes, often within or close to the run-to-run noise floor
-discussed above. It still gives up run-to-run determinism within a cell, so the
+153 passes), but the resulting overall step-time gain is modest and noisy:
+1.01--1.25$\times$ across our six sizes, often within or close to the
+run-to-run noise floor discussed above. It still gives up run-to-run determinism within a cell, so the
 case for it over M2 rests more on dispatch simplicity than on a reliably large
 speed-up on the Apple M2 specifically --- though our cross-hardware check
 (Section~\ref{sec:crosshw}) found bitonic's many dispatches costing
@@ -843,11 +793,12 @@ four methods over 0.8\,s.
   \item \textbf{Empirical damage model.} The thresholds are tuned to this scene, in
   uncalibrated simulation units, and depend on particle resolution.
   \item \textbf{Simple coupling.} Non-rotating boxes with a synchronous per-frame read-back.
-  \item \textbf{Scope relative to VR.} The original proposal targeted a CUDA,
-  DirectX~12/Unity and OpenXR pipeline at 90\,FPS and 60{,}000+ particles. We dropped
-  stereo VR output (no headset or runtime on the development machine). The solver
-  step alone takes 18.7\,ms at 98{,}952 particles with M4 (9.4\,ms at 45{,}240), but we did
-  not measure combined simulation and rendering, so we make no 90\,FPS claim.
+  \item \textbf{No stereo/VR evaluation.} We did not implement or evaluate
+  stereoscopic output; all results are from a monoscopic desktop display. The
+  solver step alone takes 22.13\,ms at 98{,}952 particles with M4 (11.38\,ms at
+  45{,}240; Table~\ref{tab:bench}), but we did not measure combined simulation
+  and rendering together, so we make no frame-rate claim for any complete,
+  rendered, VR-capable pipeline.
 \end{itemize}
 Future work: GPU timestamp profiling, a parallel scan for large grids, a radix-sort
 variant and cell-order (Morton) keys, temporal coherence between substeps,
@@ -868,9 +819,8 @@ reordering particle data into cell order was the largest single improvement
 (2.16$\times$ over M2 at 98{,}952 particles), at 2.4$\times$ the auxiliary memory.
 All four methods reproduce the naive baseline's aggregate flow statistics to
 within about 0.6\% over 0.8\,s, checked against every individual seed rather than
-only seed-averaged values, though individual trajectories diverge. Repeating the
-measurement honestly widened several of our reported uncertainty bands relative to
-an earlier single-run pass, without changing which method we would recommend.
+only seed-averaged values, though individual trajectories diverge, without
+changing which method we would recommend.
 A cross-check on a second, unrelated GPU (an NVIDIA RTX 3050 Laptop GPU via
 Vulkan on Arch Linux, against our primary Apple M2 via Metal on macOS)
 reproduced the same method ordering and accuracy agreement, which is
@@ -903,6 +853,10 @@ and Engineering, RV College of Engineering, for guidance during this work.
 \bibitem{fernandez2022} J.~A.~Fern\'andez-Fern\'andez, L.~Westhofen, F.~L\"oschner, S.~R.~Jeske, A.~Longva, and J.~Bender, ``Fast octree neighborhood search for SPH simulations,'' \emph{ACM Trans. Graph.}, vol.~41, no.~6, Art. no.~239, Dec. 2022.
 \bibitem{carensac2023} S.~Carensac, N.~Pronost, and S.~Bouakaz, ``Optimizations for predictive--corrective particle-based fluid simulation on GPU,'' \emph{Vis. Comput.}, vol.~39, pp.~983--995, 2023.
 \bibitem{mao2024} Z.~Mao, X.~Li, S.~Hu, G.~Gopalakrishnan, and A.~Li, ``A GPU accelerated mixed-precision smoothed particle hydrodynamics framework with cell-based relative coordinates,'' \emph{Eng. Anal. Bound. Elem.}, vol.~161, pp.~157--171, 2024.
+\bibitem{koschier2022} D.~Koschier, J.~Bender, B.~Solenthaler, and M.~Teschner, ``A survey on SPH methods in computer graphics,'' \emph{Comput. Graph. Forum}, vol.~41, no.~2, pp.~737--760, 2022.
+\bibitem{dominguez2022} J.~M.~Dom\'inguez, G.~Fourtakas, C.~Altomare, R.~B.~Canelas, A.~Tafuni, O.~Garc\'ia-Feal, I.~Mart\'inez-Est\'evez, A.~Mokos, R.~Vacondio, A.~J.~C.~Crespo, B.~D.~Rogers, P.~K.~Stansby, and M.~G\'omez-Gesteira, ``DualSPHysics: from fluid dynamics to multiphysics problems,'' \emph{Comput. Part. Mech.}, vol.~9, no.~5, pp.~867--895, 2022.
 \end{thebibliography}
+
+\EOD
 
 \end{document}

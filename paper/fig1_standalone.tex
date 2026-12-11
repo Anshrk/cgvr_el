@@ -1,0 +1,40 @@
+\documentclass{article}
+\usepackage{tikz}
+\pagestyle{empty}
+\usepackage[paperwidth=50cm,paperheight=30cm,margin=0pt]{geometry}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\begin{document}
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, minimum height=8mm, minimum width=22mm, align=center, font=\footnotesize, fill=blue!7},
+  gbox/.style={box, fill=green!10},
+  cbox/.style={box, fill=orange!14},
+  vbox/.style={box, fill=purple!10},
+  arr/.style={-{Stealth[length=2mm]}, thick},
+  lab/.style={font=\scriptsize\itshape}
+]
+% --- Row 1: simulation substep ---
+\node[vbox] (build) {Neighbour build\\M2: hash+bitonic+bounds\\M3/M4: count+scan+scatter};
+\node[vbox, right=6mm of build, minimum width=18mm] (reorder) {Gather\\(M4 only)};
+\node[box, right=6mm of reorder] (dens) {Density /\\pressure};
+\node[box, right=6mm of dens] (force) {Forces +\\integrate};
+\node[box, right=6mm of force] (coll) {Barricade /\\debris collision};
+\node[box, right=6mm of coll, fill=orange!14] (accum) {Atomic impulse\\accumulation};
+\draw[arr] (build)--(reorder); \draw[arr] (reorder)--(dens);
+\draw[arr] (dens)--(force); \draw[arr] (force)--(coll); \draw[arr] (coll)--(accum);
+\node[lab, above=1mm of $(build.north)!0.5!(accum.north)$] {GPU compute, repeated for each substep (M1 skips the build; purple = what differs between methods)};
+% --- Row 2: per-frame ---
+\node[cbox, below=11mm of accum] (read) {Read-back\\(per frame)};
+\node[cbox, left=6mm of read] (cpu) {CPU rigid\\integration};
+\node[cbox, left=6mm of cpu] (dmg) {Peak force /\\damage state};
+\draw[arr] (accum)--(read); \draw[arr] (read)--(cpu); \draw[arr] (cpu)--(dmg);
+\draw[arr, dashed] (cpu.south) -- ++(0,-6mm) -| (build.south);
+% --- Row 3: rendering ---
+\node[gbox, below=21mm of build] (splat) {Depth\\splat};
+\node[gbox, right=6mm of splat] (blur) {Bilateral blur\\(H, then V)};
+\node[gbox, right=6mm of blur] (norm) {Normal\\reconstruction};
+\node[gbox, right=6mm of norm] (shade) {Refraction +\\Fresnel shading};
+\node[gbox, right=6mm of shade] (ui) {Vorticity overlay\\+ UI};
+\draw[arr] (splat)--(blur); \draw[arr] (blur)--(norm); \draw[arr] (norm)--(shade); \draw[arr] (shade)--(ui);
+\node[lab, below=1mm of $(splat.south)!0.5!(ui.south)$] {Screen-space fluid rendering (render passes)};
+\end{tikzpicture}
+\end{document}
