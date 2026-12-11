@@ -56,8 +56,12 @@ memory of M2. All four methods reproduce the naive baseline's aggregate flow
 statistics to within about 0.6\% over 0.8\,s of simulated time, checked against
 every individual seed, although per-particle trajectories diverge. The solver also includes
 two-way fluid--debris coupling with a peak-force damage metric, and a screen-space
-fluid renderer. Results are from a single device and a single scenario, and the
-model is not validated against experimental dam-break data.
+fluid renderer. A cross-check on a second GPU (NVIDIA RTX 3050 Laptop, Vulkan,
+Arch Linux) reproduces the same method ordering and accuracy agreement, though
+the naive-vs-grid speedup and the build-vs-physics split both differ
+noticeably from the Apple M2 numbers. Results are from a single scenario and
+only these two devices, and the model is not validated against experimental
+dam-break data.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -699,6 +703,58 @@ M4 count+reorder & 0.3348 & $-1.2222$ & 6.050 & 1858.3 & NA \\
 \end{tabular}
 \end{table}
 
+\subsection{Cross-Hardware Check}
+\label{sec:crosshw}
+All results above are from one Apple M2. We additionally ran the identical
+benchmark suite, unmodified, on an NVIDIA GeForce RTX 3050 Laptop GPU (driver
+620.85.2.0) on Arch Linux, through \texttt{wgpu}'s Vulkan backend instead of
+Metal --- the only source change between platforms is which native backend
+\texttt{wgpu} selects. Table~\ref{tab:crosshw} gives step times.
+
+\begin{table*}[t]
+\caption{Mean step time $\pm$ standard deviation on a second GPU (NVIDIA RTX
+3050 Laptop, Vulkan, Arch Linux), same protocol as Table~\ref{tab:bench}.}
+\label{tab:crosshw}
+\centering
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Particles & M1 naive & M2 bitonic & M3 counting & M4 count+reorder \\
+\midrule
+4{,}004  & 13.94 $\pm$ 0.16 & 7.84 $\pm$ 0.27 & 4.77 $\pm$ 0.44 & 4.48 $\pm$ 0.27 \\
+19{,}404 & 111.44 $\pm$ 0.56 & 12.91 $\pm$ 0.71 & 6.38 $\pm$ 0.46 & 5.40 $\pm$ 0.23 \\
+98{,}952 & --- & 33.81 $\pm$ 1.34 & 25.68 $\pm$ 1.36 & 12.29 $\pm$ 0.38 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+The qualitative ordering we report throughout --- M4 $<$ M3 $\le$ M2, and
+reordering (M4) as the single largest optimisation --- holds on this
+completely different GPU vendor, driver, graphics API, and operating system:
+M2$\div$M4 ranges 1.75--2.75$\times$ here (versus 1.26--2.16$\times$ on the
+M2), if anything a slightly larger effect. Accuracy agreement with the naive
+baseline also reproduces closely: at 19{,}404 particles, step 100, mean
+height, front position, kinetic energy and mean density all again agree with
+M1 to within about 0.1\%, and the RMS per-particle divergence is
+$0.090\pm0.002$\,m for M2 and $0.089\pm0.002$\,m for M3 --- essentially the
+same magnitude as the $0.086$ and $0.083$\,m found on the M2 (Table~\ref{tab:acc}).
+
+Two things do \emph{not} reproduce. First, the naive-vs-grid speedup is
+markedly smaller here: M2/M1 reaches only 22.7$\times$ at 35{,}046 particles
+(versus 57.5$\times$ on the Apple M2), and we could not run naive beyond that
+size in reasonable time either way. Second, and more interesting, the
+build-vs-physics split is qualitatively different: the bitonic build is
+75\% of M2's step at 19{,}404 particles on this GPU (versus 32\% on the
+Apple M2) and still 41\% at 98{,}952 particles (versus 20\%). We did not
+instrument why, but a plausible explanation is that the bitonic sort's many
+dispatches per substep (up to 153 at our largest size) carry more
+per-dispatch submission overhead on this discrete-GPU/Vulkan/NVIDIA
+combination than on Apple's unified-memory/Metal stack, where the
+counting-sort methods' far fewer dispatches (6) would be comparatively
+unaffected. If true, this would make the case for preferring M3/M4 over M2
+\emph{stronger}, not weaker, on this kind of hardware --- but this is one
+machine, one driver version, and one run, and we did not isolate the cause,
+so we report the pattern rather than claim to explain it.
+
 \subsection{Discussion and Recommendations}
 \label{sec:disc}
 \emph{Naive} is only reasonable for a few thousand particles or as a correctness
@@ -712,7 +768,10 @@ repeated-run statistics, noisier than a single run suggests: 1.01--1.25$\times$
 across our six sizes, often within or close to the run-to-run noise floor
 discussed above. It still gives up run-to-run determinism within a cell, so the
 case for it over M2 rests more on dispatch simplicity than on a reliably large
-speed-up. \emph{Reordering} (M4) was the single most effective optimisation we
+speed-up on the Apple M2 specifically --- though our cross-hardware check
+(Section~\ref{sec:crosshw}) found bitonic's many dispatches costing
+disproportionately more on a discrete NVIDIA GPU, which would make dispatch
+simplicity itself a bigger practical factor there. \emph{Reordering} (M4) was the single most effective optimisation we
 tried, and its benefit generally increases with problem size (up to
 $2.16\times$ over M2 at 98{,}952 particles), though not perfectly monotonically
 in our data, but it costs 2.4$\times$ the auxiliary memory of M2. On a
@@ -736,10 +795,14 @@ four methods over 0.8\,s.
 \section{Threats to Validity and Limitations}
 \label{sec:limits}
 \begin{itemize}
-  \item \textbf{One device, one scenario.} All numbers are from one Apple M2 and one
-  dam-break configuration. Ratios between methods may differ on discrete GPUs with
-  different memory hierarchies, subgroup support, atomics throughput or dispatch
-  overhead. We make no claim about other hardware.
+  \item \textbf{Two devices, one scenario.} The main numbers are from one Apple
+  M2; Section~\ref{sec:crosshw} adds a single run on one NVIDIA RTX 3050 Laptop
+  GPU (Vulkan, Arch Linux) as a cross-check, not a systematic hardware survey.
+  The qualitative ordering of methods held, but the naive-vs-grid speedup and
+  the build-vs-physics split both differed noticeably between the two, which
+  is itself evidence that ratios can depend on GPU vendor, driver, memory
+  hierarchy, or dispatch-submission overhead in ways we did not isolate. Both
+  runs use the same single dam-break configuration throughout.
   \item \textbf{Early-time window.} Each configuration was measured from three
   independently seeded repetitions (120 pooled steps; Section~\ref{sec:setup}), so
   the reported spread reflects real run-to-run variation, not just per-step noise
@@ -768,7 +831,9 @@ four methods over 0.8\,s.
 \end{itemize}
 Future work: GPU timestamp profiling, a parallel scan for large grids, a radix-sort
 variant and cell-order (Morton) keys, temporal coherence between substeps,
-non-blocking debris read-back, an incompressible solver, additional hardware,
+non-blocking debris read-back, an incompressible solver, explaining the
+build-vs-physics discrepancy found on our second GPU (Section~\ref{sec:crosshw})
+with hardware counters, broader hardware coverage beyond our two devices,
 mixed-precision neighbour search \cite{mao2024}, and validation against measured
 dam-break data.
 
@@ -786,8 +851,14 @@ within about 0.6\% over 0.8\,s, checked against every individual seed rather tha
 only seed-averaged values, though individual trajectories diverge. Repeating the
 measurement honestly widened several of our reported uncertainty bands relative to
 an earlier single-run pass, without changing which method we would recommend.
-These findings come from one device and one scenario, and should be reproduced on
-other hardware before being generalised.
+A cross-check on a second, unrelated GPU (an NVIDIA RTX 3050 Laptop GPU via
+Vulkan on Arch Linux, against our primary Apple M2 via Metal on macOS)
+reproduced the same method ordering and accuracy agreement, which is
+reassuring, but it also surfaced real differences --- a smaller naive-vs-grid
+speedup and a markedly different build-vs-physics split --- that we did not
+have the means to explain. These findings come from one scenario and only
+these two devices, and broader hardware coverage would be needed before
+generalising further.
 
 \section*{Acknowledgment}
 The authors thank Dr.~Soumya A and Dr.~Sandhya S, Department of Computer Science

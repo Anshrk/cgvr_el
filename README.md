@@ -221,8 +221,15 @@ studies pool three independently seeded repetitions (not just one run) for real 
 statistics, not only step-to-step noise. The LaTeX paper in `paper/` reports these results
 (`cd paper && latexmk -pdf paper.tex`).
 
-All numbers in the paper are from one Apple M2 — a second GPU/vendor/OS datapoint is explicitly
-called out as missing. `scripts/run_bench_linux.sh` sets up and runs this same benchmark on a
-fresh Linux machine (checks for a working Vulkan driver first, installs Rust if needed, clones
-the repo, builds, runs `--bench`, and tells you exactly what to send back). It's unmodified from
-what runs on macOS — `wgpu`'s `Backends::PRIMARY` picks Vulkan on Linux, Metal here, automatically.
+`scripts/run_bench_linux.sh` sets up and runs this same benchmark on a fresh Linux machine (checks
+for a working Vulkan driver first, installs Rust if needed, clones the repo, builds, runs
+`--bench`, and tells you exactly what to send back). It's unmodified from what runs on
+macOS — `wgpu`'s `Backends::PRIMARY` picks Vulkan on Linux, Metal here, automatically.
+
+The paper now reports results from two devices: the primary Apple M2, and a cross-check run on an
+NVIDIA RTX 3050 Laptop GPU (Vulkan, Arch Linux) via that script — raw CSVs in
+`benchmark_results_rtx3050_arch.csv` / `benchmark_accuracy_rtx3050_arch.csv` (the unsuffixed
+`benchmark_accuracy.csv` is the M2 run). That second run is also what caught a real shader bug
+(`forces_integrate*.wgsl` built its output `Particle` as a local variable of the same struct type
+used in a storage buffer — invalid SPIR-V layout under strict Vulkan validation, invisible on
+Metal, which doesn't validate this) that never showed up testing on Metal alone.
