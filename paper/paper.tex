@@ -83,17 +83,32 @@ independent given its neighbours, which maps well to GPU compute. The main
 obstacle is neighbour search. A direct evaluation costs $O(n^2)$ per step, which
 becomes prohibitive beyond a few thousand particles.
 
-This paper makes a controlled comparison of four GPU neighbour-search strategies
-inside one SPH solver for an urban-flood dam-break scenario, and describes the
-surrounding interactive system. Our contributions are:
+Each of the techniques we study --- bitonic-sort grids, counting-sort grids,
+cell-ordered data layouts --- is individually well established
+(Section~\ref{sec:relatedwork}). What is missing from the literature is a
+controlled measurement of which of these choices actually matters, and by how
+much, when every other variable is held fixed. Published numbers for
+different neighbour-search strategies typically come from different papers,
+different solvers, different scenes, and different hardware, which conflates
+the algorithmic choice with everything else that differs between studies; a
+reader cannot tell whether a reported speed-up is due to the sort algorithm,
+the data layout, the particle count, or the GPU. This paper isolates those
+variables one at a time, inside one SPH solver, on an urban-flood dam-break
+scenario, and reports which lever is worth pulling and which is not. We also
+describe the surrounding interactive system built around it. Our contributions
+are:
 \begin{enumerate}
   \item Four interchangeable neighbour-search implementations (naive, bitonic-sort
   grid, counting-sort grid, counting-sort grid with data reordering) that share
-  identical physics, so that M2 vs.\ M3 isolates the build algorithm and M3 vs.\
-  M4 isolates the memory layout (Section~\ref{sec:neighbour}).
+  identical physics, so that M2 vs.\ M3 isolates the build algorithm alone and
+  M3 vs.\ M4 isolates the memory layout alone (Section~\ref{sec:neighbour}) ---
+  an ablation that, to our knowledge, existing single-technique papers do not
+  provide against one another.
   \item A comparative study on measured step time, build-vs-physics cost
   breakdown, scaling exponent, auxiliary memory, and numerical agreement with
-  the naive baseline (Section~\ref{sec:results}).
+  the naive baseline, repeated across independent seeded trials and a second,
+  unrelated GPU rather than taken from a single run on one machine
+  (Section~\ref{sec:results}).
   \item A two-way fluid--debris coupling that accumulates reaction impulses on the
   GPU with fixed-point atomics (WGSL has no floating-point atomics), with a
   peak-force damage metric (Sections~\ref{sec:coupling} and~\ref{sec:impact}).
@@ -108,6 +123,7 @@ We state in Section~\ref{sec:limits} what we did \emph{not} do, including valida
 against experimental dam-break data.
 
 \section{Related Work}
+\label{sec:relatedwork}
 SPH was introduced for astrophysical flows \cite{monaghan1992} and adapted to
 interactive graphics by M\"uller \emph{et al.}\ \cite{muller2003}, whose kernel
 set (poly6, spiky, viscosity) we use. Becker and Teschner \cite{becker2007}
@@ -141,7 +157,11 @@ confirm or contradict this for our own grid. Mao \emph{et al.}\
 \cite{mao2024} attack neighbour search from an orthogonal angle, using a
 relative-coordinate cell-linked list to make half-precision (FP16) search
 numerically safe, a lever we did not combine with our four strategies but
-flag as plausible future work (Section~\ref{sec:limits}).
+flag as plausible future work (Section~\ref{sec:limits}). Each of these three
+studies evaluates one lever against its own baseline, on its own solver and
+scenario; none of them isolates sort algorithm from data layout against each
+other the way M2--M3--M4 do here, which is the specific gap our comparison
+targets rather than a new neighbour-search method of our own.
 
 For rendering, van der Laan \emph{et al.}\ \cite{vanderlaan2009} proposed
 screen-space fluid rendering, which avoids mesh extraction by splatting particle
