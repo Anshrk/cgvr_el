@@ -210,7 +210,7 @@ impl ApplicationHandler for App {
                             scene.sph.toggle_neighbor_search();
                             eprintln!(
                                 "[cgvr] neighbor search: {}",
-                                if scene.sph.using_grid() { "grid (M2)" } else { "naive (M1)" }
+                                scene.sph.strategy().label()
                             );
                         }
                         if s.as_str().eq_ignore_ascii_case("f") {
@@ -349,83 +349,9 @@ fn place_debris_at_cursor(scene: &mut Scene) {
     eprintln!("[cgvr] {:?} placed at ({:.2}, {:.2}, {:.2})", kind, center[0], center[1], center[2]);
 }
 
-/// Spacing presets swept by the `B` benchmark (smaller spacing = more
-/// particles). Chosen to span roughly the same particle-count range as the
-/// README's original one-off naive-vs-grid measurement (~19k-~53k), plus a
-/// smaller baseline, without going so large that the naive O(n^2) pass
-/// hangs for an impractically long time.
-const BENCHMARK_SPACINGS: &[f32] = &[0.16, 0.12, 0.09];
-const BENCHMARK_WARMUP_FRAMES: u32 = 5;
-const BENCHMARK_TIMED_FRAMES: u32 = 60;
-
-/// Runs each spacing preset through a fixed number of `SphSim::step` calls,
-/// honestly timed with a blocking `device.poll(wait_indefinitely())` after
-/// every submit (same technique used for the README's original one-off
-/// naive-vs-grid measurement, never shipped in the per-frame path since it's
-/// a real GPU/CPU sync point) — both neighbor-search strategies at the
-/// smaller presets, grid-only at the largest (naive would take far too long
-/// per frame there to be worth waiting on). Writes one row per
-/// (spacing, strategy) to `benchmark_results.csv` in the working directory.
-/// Uses fully separate `SphSim` instances — doesn't touch `scene.sph` or the
-/// live view at all, so the running demo is unaffected once this returns.
+/// `B` key: runs the four-way comparison in `bench.rs` (blocks the UI until done).
 fn run_benchmark(scene: &mut Scene) {
-    eprintln!("[cgvr] benchmark: starting ({} presets)...", BENCHMARK_SPACINGS.len());
-    let device = &scene.gpu.device;
-    let queue = &scene.gpu.queue;
-    let base_config = scene.ui_config;
-
-    let mut rows: Vec<(f32, u32, &'static str, f32)> = Vec::new();
-
-    for (i, &spacing) in BENCHMARK_SPACINGS.iter().enumerate() {
-        let config = DamBreakConfig { spacing, ..base_config };
-        // Skip the naive pass at the largest preset — this project's own
-        // earlier measurement already showed naive running ~10x slower
-        // than grid in this particle-count range, and it only gets worse.
-        let strategies: &[bool] = if i == BENCHMARK_SPACINGS.len() - 1 { &[true] } else { &[true, false] };
-
-        for &use_grid in strategies {
-            let mut sph = SphSim::new(device, config);
-            if !use_grid {
-                sph.toggle_neighbor_search();
-            }
-            let particle_count = sph.particle_count();
-            let strategy_label = if use_grid { "grid" } else { "naive" };
-
-            for _ in 0..BENCHMARK_WARMUP_FRAMES {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-                sph.step(queue, &mut encoder);
-                queue.submit(Some(encoder.finish()));
-                device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll failed");
-            }
-
-            let start = Instant::now();
-            for _ in 0..BENCHMARK_TIMED_FRAMES {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-                sph.step(queue, &mut encoder);
-                queue.submit(Some(encoder.finish()));
-                device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll failed");
-            }
-            let avg_ms = start.elapsed().as_secs_f32() * 1000.0 / BENCHMARK_TIMED_FRAMES as f32;
-
-            eprintln!(
-                "[cgvr] benchmark: {particle_count} particles, {strategy_label}: {avg_ms:.3} ms/step (~{:.0} FPS)",
-                1000.0 / avg_ms.max(0.001)
-            );
-            rows.push((spacing, particle_count, strategy_label, avg_ms));
-        }
-    }
-
-    let mut csv = String::from("spacing,particle_count,strategy,avg_step_ms,avg_fps\n");
-    for (spacing, particle_count, strategy, avg_ms) in &rows {
-        csv.push_str(&format!(
-            "{spacing},{particle_count},{strategy},{avg_ms:.4},{:.2}\n",
-            1000.0 / avg_ms.max(0.001)
-        ));
-    }
-    match std::fs::write("benchmark_results.csv", &csv) {
-        Ok(()) => eprintln!("[cgvr] benchmark: wrote benchmark_results.csv"),
-        Err(e) => eprintln!("[cgvr] benchmark: failed to write benchmark_results.csv: {e}"),
-    }
+    crate::bench::run(&scene.gpu.device, &scene.gpu.queue, scene.ui_config);
 }
 
 /// Draws the settings panel: live profiling readouts, the keybind
@@ -443,7 +369,7 @@ fn draw_settings_panel(
     let frame_ms = scene.last_frame_ms;
     let particle_count = scene.sph.particle_count();
     let barricade_count = scene.sph.barricades().len();
-    let using_grid = scene.sph.using_grid();
+    let strategy_label = scene.sph.strategy().label();
     let ssfr_enabled = scene.renderer.ssfr_enabled();
     let vorticity_on = scene.renderer.vorticity_heatmap_enabled();
     let adaptive_dt = scene.sph.adaptive_dt_enabled();
@@ -504,7 +430,7 @@ fn draw_settings_panel(
                         ui.label(format!("Barricades: {barricade_count} / 8"));
                         ui.label(format!(
                             "Neighbor search: {}",
-                            if using_grid { "grid (M2)" } else { "naive O(n^2) (M1)" }
+                            strategy_label
                         ));
                         ui.label(format!(
                             "Render view: {}",

@@ -100,7 +100,7 @@ cargo run --release
 | Right-click | Place a barricade (ray-cast onto the floor at the cursor) — up to 8 at once, oldest replaced |
 | `1` / `2` / `3` | Select Crate / Tree / House as the next debris kind to place |
 | Middle-click / `E` | Place the selected debris kind (ray-cast onto the floor) — up to 16 at once, oldest replaced. Use `E` if your input device has no middle-click (e.g. a trackpad) |
-| `G` | Toggle neighbor-search strategy (grid-accelerated vs. naive O(n²)) — watch the FPS change |
+| `G` | Cycle the neighbor-search strategy: naive O(n²) → bitonic-sort grid → counting-sort grid → counting-sort grid + particle reordering — watch the FPS change |
 | `F` | Toggle rendering mode: M1 point-sprite debug view vs. M3 screen-space fluid rendering (SSFR) |
 | `R` | Reset the simulation to its initial dam-break state and clear all barricades |
 | `P` | Pause/resume the simulation (camera controls keep working while paused) |
@@ -110,7 +110,7 @@ cargo run --release
 | `U` | Toggle the settings panel |
 | `V` | Toggle the vorticity heatmap overlay (SSFR view only — press `F` first) |
 | `D` | Toggle dynamic CFL timestep vs. fixed dt — watch `dt` in the log shrink during a fast splash |
-| `B` | Run a benchmark sweep (naive vs. grid across a few particle counts), writes `benchmark_results.csv` |
+| `B` | Run the four-way benchmark (blocks the UI until done), writes `benchmark_results.csv` and `benchmark_accuracy.csv` |
 
 Movable debris (M7) spawns pre-placed in the dam-break's path as a small "urban flood" scene —
 trees and crates scattered where the collapsing column will reach them, and a row of houses
@@ -204,3 +204,18 @@ as well as Vulkan/DX12 elsewhere — without requiring an NVIDIA GPU. The comput
   neighbor-search architecture this project's M2 is based on
 - van der Laan, Green, Sainz (2009) — *Screen space fluid rendering with curvature flow* — the
   basis for the M3 rendering pipeline
+
+## Four-way neighbor-search comparison
+
+`src/bench.rs` compares four strategies (identical physics, different neighbor search):
+naive, bitonic-sort grid, counting-sort grid, and counting-sort grid + particle reordering.
+Run it headless with:
+
+```sh
+cargo run --release -- --bench
+```
+
+It writes `benchmark_results.csv` (step time, build time, memory per method and particle count)
+and `benchmark_accuracy.csv` (agreement with the naive baseline). The initial particle jitter is
+seeded, so runs start from the same state. The LaTeX paper in `paper/` reports these results
+(`cd paper && latexmk -pdf paper.tex`).

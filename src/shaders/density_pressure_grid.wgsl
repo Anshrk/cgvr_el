@@ -41,6 +41,10 @@ struct GridParams {
 @group(1) @binding(2) var<storage, read> cell_start: array<u32>;
 @group(1) @binding(3) var<storage, read> cell_end: array<u32>;
 
+// Method 4: particles are already physically in cell-sorted order, so the
+// range index k *is* the particle index (no particle_indices indirection).
+override REORDERED: bool = false;
+
 const PI: f32 = 3.14159265358979;
 const SENTINEL: u32 = 0xFFFFFFFFu;
 
@@ -88,7 +92,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 let end = cell_end[cell];
                 for (var k: u32 = start; k < end; k = k + 1u) {
-                    let j = particle_indices[k];
+                    var j = k;
+                    if (!REORDERED) {
+                        j = particle_indices[k];
+                    }
                     let diff = position_i - particles[j].position;
                     let r2 = dot(diff, diff);
                     density = density + params.particle_mass * poly6(r2, h);

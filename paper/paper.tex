@@ -1,0 +1,733 @@
+% IEEE Access-style paper. Built on IEEEtran (journal mode), which is what the
+% official ieeeaccess.cls extends. To switch to the official class, download
+% ieeeaccess.cls from the IEEE Access author kit and replace the \documentclass
+% line and the title/author/abstract front matter as noted below.
+\documentclass[journal]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.16}
+\usepackage[hidelinks]{hyperref}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125em X}}
+
+\begin{document}
+
+\title{Comparative Study of Four GPU Neighbour-Search Strategies for Real-Time SPH Dam-Break Simulation with Two-Way Debris Coupling}
+
+\author{\IEEEauthorblockN{First Author}\\
+\IEEEauthorblockA{Department of Computer Science, University Name, City, Country\\
+Corresponding author: First Author (email@example.com)}}
+
+\markboth{IEEE Access Style Manuscript}{First Author: Comparison of GPU Neighbour Search for SPH Dam-Break Simulation}
+
+\maketitle
+
+\begin{abstract}
+Smoothed Particle Hydrodynamics (SPH) can drive interactive flood simulation,
+but its cost is dominated by neighbour search, and the many GPU strategies for it
+are rarely compared head to head under identical physics. We implement four
+neighbour-search methods in one portable GPU solver (WGSL compute shaders on
+\texttt{wgpu}, executing on Apple Metal): (M1) a naive $O(n^2)$ loop, (M2) a
+uniform grid built with a bitonic sort, (M3) a uniform grid built with a
+counting sort (atomic histogram, prefix scan, scatter), and (M4) the counting-sort
+grid plus a pass that physically reorders particle data into cell order. All four
+share the same density, pressure, viscosity, cohesion and boundary code, so
+differences are attributable to neighbour search alone. On an Apple M2 with
+4{,}004 to 98{,}952 particles, we measure step time, the split between structure
+build and physics, auxiliary memory, and agreement with the naive baseline. The
+grid methods are 4.9--90$\times$ faster than the naive loop (at 35{,}046 particles,
+701\,ms versus 7.8\,ms for M4). Replacing the bitonic sort with a counting sort
+speeds the build by 1.4$\times$ at 98{,}952 particles but improves total step time
+by only 7\%. Data reordering is the larger effect: it cuts the density/force cost
+by 2.2$\times$ and the total step by 1.9$\times$ at 98{,}952 particles, at the price
+of 2.4$\times$ the auxiliary memory of M2. All four methods reproduce the naive
+baseline's aggregate flow statistics to within 0.5\% over 0.8\,s of simulated time
+in our test, although per-particle trajectories diverge. The solver also includes
+two-way fluid--debris coupling with a peak-force damage metric, and a screen-space
+fluid renderer. Results are from a single device and a single scenario, and the
+model is not validated against experimental dam-break data.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Smoothed particle hydrodynamics, GPU computing, spatial hashing, fluid--structure
+interaction, screen-space fluid rendering, flood simulation, real-time graphics.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{F}{lood} events such as dam failures are difficult to communicate
+because their consequences depend on how fast the water arrives, what it carries,
+and how far its destructive force reaches. Offline hydrodynamic solvers can answer
+such questions but are not interactive. Game-oriented fluid solvers are interactive
+but rarely expose quantities such as impact force on structures.
+
+Smoothed Particle Hydrodynamics (SPH) \cite{monaghan1992,muller2003} is a natural
+fit for interactive free-surface flow: it is Lagrangian, so splashes, thin sheets,
+and fragmentation need no special treatment, and every particle's update is
+independent given its neighbours, which maps well to GPU compute. The main
+obstacle is neighbour search. A direct evaluation costs $O(n^2)$ per step, which
+becomes prohibitive beyond a few thousand particles.
+
+This paper makes a controlled comparison of four GPU neighbour-search strategies
+inside one SPH solver for an urban-flood dam-break scenario, and describes the
+surrounding interactive system. Our contributions are:
+\begin{enumerate}
+  \item Four interchangeable neighbour-search implementations (naive, bitonic-sort
+  grid, counting-sort grid, counting-sort grid with data reordering) that share
+  identical physics, so that M2 vs.\ M3 isolates the build algorithm and M3 vs.\
+  M4 isolates the memory layout (Section~\ref{sec:neighbour}).
+  \item A comparative study on measured step time, build-vs-physics cost
+  breakdown, scaling exponent, auxiliary memory, and numerical agreement with
+  the naive baseline (Section~\ref{sec:results}).
+  \item A two-way fluid--debris coupling that accumulates reaction impulses on the
+  GPU with fixed-point atomics (WGSL has no floating-point atomics), with a
+  peak-force damage metric (Sections~\ref{sec:coupling} and~\ref{sec:impact}).
+  \item A screen-space fluid rendering pipeline with refraction, a
+  Fresnel-weighted reflection and a vorticity overlay (Section~\ref{sec:render}).
+\end{enumerate}
+We state in Section~\ref{sec:limits} what we did \emph{not} do, including validation
+against experimental dam-break data.
+
+\section{Related Work}
+SPH was introduced for astrophysical flows \cite{monaghan1992} and adapted to
+interactive graphics by M\"uller \emph{et al.}\ \cite{muller2003}, whose kernel
+set (poly6, spiky, viscosity) we use. Becker and Teschner \cite{becker2007}
+studied weakly compressible SPH (WCSPH) for free-surface flows, and
+Ihmsen \emph{et al.}\ \cite{ihmsen2014} survey the field, including incompressible
+variants that permit larger time steps at higher per-step cost.
+
+GPU SPH was explored by Harada \emph{et al.}\ \cite{harada2007}. Green
+\cite{green2010} popularised the sorted uniform grid for GPU particle systems:
+assign each particle a cell key, sort by key, recover per-cell start/end indices,
+and reorder particle data so that neighbours are contiguous in memory. The sort
+can be a comparison network such as bitonic sort \cite{batcher1968}, which is
+data-independent and needs only dispatch boundaries for synchronisation, or a
+counting sort \cite{cormen2009}, which replaces comparisons with a per-cell
+histogram and an exclusive prefix sum \cite{blelloch1990}. Ihmsen \emph{et al.}\
+\cite{ihmsen2011} discuss cache-oriented particle ordering for parallel SPH on
+CPUs. Our study re-examines these choices on a consumer unified-memory GPU using a
+portable compute-shader API, and isolates their effects one at a time.
+
+For rendering, van der Laan \emph{et al.}\ \cite{vanderlaan2009} proposed
+screen-space fluid rendering, which avoids mesh extraction by splatting particle
+depth, smoothing it, and reconstructing normals. We smooth with a separable
+bilateral filter \cite{tomasi1998} to preserve silhouettes. Rigid--fluid coupling
+in SPH is treated in detail by Akinci \emph{et al.}\ \cite{akinci2012} with
+boundary-particle sampling; our coupling is deliberately simpler (Section~\ref{sec:coupling}).
+
+\section{Method}
+
+\subsection{SPH Formulation}
+Each particle $i$ carries position $\mathbf{x}_i$, velocity $\mathbf{v}_i$,
+density $\rho_i$, and pressure $p_i$. Density is a kernel-weighted sum over
+neighbours within the smoothing radius $h$,
+\begin{equation}
+\rho_i = \sum_j m\, W_{\text{poly6}}(\lVert\mathbf{x}_i-\mathbf{x}_j\rVert, h),
+\end{equation}
+and pressure follows a linear equation of state,
+\begin{equation}
+p_i = k\,(\rho_i - \rho_0),
+\end{equation}
+with stiffness $k$ and rest density $\rho_0$. With $\mathbf{r}_{ij}=\mathbf{x}_i-\mathbf{x}_j$,
+$r=\lVert\mathbf{r}_{ij}\rVert$, and $\hat{\mathbf{r}}_{ij}=\mathbf{r}_{ij}/r$,
+the pressure, viscosity, and cohesion forces on particle $i$ are
+\begin{align}
+\mathbf{f}^{p}_i &= -\sum_j m\,\frac{p_i+p_j}{2\rho_j}\,\nabla W_{\text{spiky}}(r,h),\\
+\mathbf{f}^{\mu}_i &= \mu \sum_j m\,\frac{\mathbf{v}_j-\mathbf{v}_i}{\rho_j}\,\nabla^2 W_{\text{visc}}(r,h),\\
+\mathbf{f}^{c}_i &= -c \sum_j m\,\frac{h-r}{h}\,\hat{\mathbf{r}}_{ij},
+\end{align}
+where $\nabla W_{\text{spiky}}$ is taken along $\hat{\mathbf{r}}_{ij}$ and
+$\nabla^2W_{\text{visc}}=\frac{45}{\pi h^6}(h-r)$. The cohesion term is a
+short-range linear attraction of strength $c$ that acts as a crude surface
+tension. Without it we observed that the water behaves like a spray of
+independent particles rather than forming sheets and droplets. The acceleration
+is $\mathbf{a}_i = (\mathbf{f}^p_i+\mathbf{f}^\mu_i+\mathbf{f}^c_i)/\rho_i + \mathbf{g}$,
+and velocities are advanced with semi-implicit Euler and clamped to
+15\,m/s as a stability guard.
+
+Table~\ref{tab:params} lists the default scenario. Particle mass is
+$m=\rho_0 s^3$ for spacing $s$, and $h=1.3\,s$. The initial water column occupies
+22\% of the domain length and 45\% of its height.
+
+\begin{table}[t]
+\caption{Default Simulation Parameters}
+\label{tab:params}
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+Parameter & Symbol & Value \\
+\midrule
+Domain (m) & & $10\times 6\times 3$ \\
+Rest density (kg/m$^3$) & $\rho_0$ & 1000 \\
+Stiffness & $k$ & 40 \\
+Viscosity & $\mu$ & 1.5 \\
+Cohesion & $c$ & 20 \\
+Smoothing radius & $h$ & $1.3\,s$ \\
+Time step (s) & $\Delta t$ & $10^{-3}$ (max) \\
+Substeps per frame & & 8 (default) \\
+Wall restitution damping & & 0.5 \\
+Barricade/debris damping & & 0.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Time Stepping}
+Each rendered frame advances several fixed substeps so that simulated time keeps
+pace with wall-clock time at a small, stable $\Delta t$; the substep count is
+adjustable at run time (1--32). Optionally, $\Delta t$ is chosen
+adaptively from a CFL-style condition \cite{courant1928},
+\begin{equation}
+\Delta t = \operatorname{clamp}\!\left(C\,\frac{h}{v_{\max}},\;\Delta t_{\min},\;\Delta t_{\max}\right),
+\end{equation}
+with $C=0.02$, $\Delta t_{\min}=2\times10^{-4}$\,s and $\Delta t_{\max}=10^{-3}$\,s.
+$\Delta t_{\max}$ is the fixed step that we found stable at the chosen stiffness. In
+this weakly compressible model the real stability limit is dominated by the
+pressure stiffness rather than advection, so $v_{\max}$ is refreshed on the
+once-per-second statistics read-back rather than through a per-frame GPU
+reduction. The adaptive step therefore shrinks visibly during fast splashes but
+should not be read as a rigorous stability guarantee.
+
+\subsection{Four Neighbour-Search Strategies}
+\label{sec:neighbour}
+All four strategies evaluate identical density, pressure, viscosity, cohesion,
+vorticity and collision code; only the way a thread finds the particles within
+distance $h$ differs. The grid methods use cubic cells of side $h$, so all
+neighbours lie in the $3\times3\times3$ block of cells around the particle. Each
+method is selected at run time (key \texttt{G}). Table~\ref{tab:methods}
+summarises them and Fig.~\ref{fig:pipeline} shows where they sit in a substep.
+
+\begin{table}[t]
+\caption{Summary of the Four Methods ($n$ particles, $C$ cells, $N$ = $n$ padded to
+a power of two, $B=\lceil C/256\rceil$)}
+\label{tab:methods}
+\centering
+\footnotesize
+\begin{tabular}{@{}ll p{2.7cm} p{2.2cm}@{}}
+\toprule
+ & Method & Build passes (dispatches) & Build work \\
+\midrule
+M1 & Naive & none & --- (search $O(n^2)$) \\
+M2 & Bitonic grid & hash, $\tfrac12\log_2N(\log_2N{+}1)$ sort stages, 2 bounds & $O(N\log^2 N)$ \\
+M3 & Counting grid & clear, count, block-sum, block-scan, write, scatter (6) & $O(n{+}C)$ \\
+M4 & Counting + reorder & as M3, plus gather (7) & $O(n{+}C)$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{M1: naive} Each particle loops over all $n$ particles in the density
+and force passes, $O(n^2)$ work per substep. It needs no auxiliary memory and is
+the correctness baseline.
+
+\paragraph{M2: bitonic-sort grid} Each particle writes its linear cell key
+(padded to $N$ with sentinels); a bitonic network sorts (key, index) pairs, using
+one dispatch per compare-exchange stage (e.g.\ 153 stages for $N=2^{17}$); a
+bounds pass records each cell's start and end in the sorted array. The density
+and force passes visit the 27 cells and read neighbours through the sorted index
+array, $j=\mathtt{indices}[k]$. The result is deterministic.
+
+\paragraph{M3: counting-sort grid} The same tables are built without a comparison
+sort. (i)~A clear pass zeroes a per-cell counter array. (ii)~Each particle computes
+its key and takes a rank with \texttt{atomicAdd} on its cell's counter, which
+returns the number of earlier arrivals. (iii)~An exclusive prefix sum over the
+counters yields each cell's start offset. The scan is done in three dispatches:
+each thread sums a chunk of 256 cells into a block sum; a single thread scans the
+$B$ block sums; each thread rewrites its chunk with start/end offsets, using a
+sentinel for empty cells. (iv)~A scatter pass writes particle $i$ to
+$\mathtt{start}[\mathrm{key}_i]+\mathrm{rank}_i$. The resulting
+\texttt{indices}/\texttt{start}/\texttt{end} tables have the same layout as in M2, so
+the identical density and force shaders consume them. Atomic ranking makes the
+order of particles \emph{within} a cell non-deterministic from run to run, which
+changes only floating-point summation order. The single-thread block scan is serial
+in $B$ and is a potential bottleneck for very large grids.
+
+\paragraph{M4: counting sort plus data reordering} After M3's build, a gather pass
+copies the particle array into cell-sorted order,
+$\mathtt{sorted}[i]=\mathtt{particles}[\mathtt{indices}[i]]$. The density pass runs
+in place on the sorted copy, and the force/integration pass reads the sorted copy and
+writes the next ping-pong buffer. Since the range $[\mathtt{start},\mathtt{end})$ now
+indexes the sorted array directly, neighbour reads use $j=k$ with no index
+indirection, and particles in the same or adjacent cells are adjacent in memory.
+This is implemented with a WGSL pipeline-overridable constant, so M2/M3 and M4 share
+the same shader source. The cost is one extra 48-byte-per-particle buffer and one
+extra gather pass per substep.
+
+Particle data are double-buffered in all methods so that no thread observes a
+partially updated neighbour.
+
+\begin{figure*}[t]
+\centering
+\resizebox{0.95\textwidth}{!}{%
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, minimum height=8mm, minimum width=22mm, align=center, font=\footnotesize, fill=blue!7},
+  gbox/.style={box, fill=green!10},
+  cbox/.style={box, fill=orange!14},
+  vbox/.style={box, fill=purple!10},
+  arr/.style={-{Stealth[length=2mm]}, thick},
+  lab/.style={font=\scriptsize\itshape}
+]
+% --- Row 1: simulation substep ---
+\node[vbox] (build) {Neighbour build\\M2: hash+bitonic+bounds\\M3/M4: count+scan+scatter};
+\node[vbox, right=6mm of build, minimum width=18mm] (reorder) {Gather\\(M4 only)};
+\node[box, right=6mm of reorder] (dens) {Density /\\pressure};
+\node[box, right=6mm of dens] (force) {Forces +\\integrate};
+\node[box, right=6mm of force] (coll) {Barricade /\\debris collision};
+\node[box, right=6mm of coll, fill=orange!14] (accum) {Atomic impulse\\accumulation};
+\draw[arr] (build)--(reorder); \draw[arr] (reorder)--(dens);
+\draw[arr] (dens)--(force); \draw[arr] (force)--(coll); \draw[arr] (coll)--(accum);
+\node[lab, above=1mm of $(build.north)!0.5!(accum.north)$] {GPU compute, repeated for each substep (M1 skips the build; purple = what differs between methods)};
+% --- Row 2: per-frame ---
+\node[cbox, below=11mm of accum] (read) {Read-back\\(per frame)};
+\node[cbox, left=6mm of read] (cpu) {CPU rigid\\integration};
+\node[cbox, left=6mm of cpu] (dmg) {Peak force /\\damage state};
+\draw[arr] (accum)--(read); \draw[arr] (read)--(cpu); \draw[arr] (cpu)--(dmg);
+\draw[arr, dashed] (cpu.south) -- ++(0,-6mm) -| node[lab, pos=0.25, below] {upload debris array} (build.south);
+% --- Row 3: rendering ---
+\node[gbox, below=21mm of build] (splat) {Depth\\splat};
+\node[gbox, right=6mm of splat] (blur) {Bilateral blur\\(H, then V)};
+\node[gbox, right=6mm of blur] (norm) {Normal\\reconstruction};
+\node[gbox, right=6mm of norm] (shade) {Refraction +\\Fresnel shading};
+\node[gbox, right=6mm of shade] (ui) {Vorticity overlay\\+ UI};
+\draw[arr] (splat)--(blur); \draw[arr] (blur)--(norm); \draw[arr] (norm)--(shade); \draw[arr] (shade)--(ui);
+\node[lab, below=1mm of $(splat.south)!0.5!(ui.south)$] {Screen-space fluid rendering (render passes)};
+\end{tikzpicture}}
+\caption{System overview. Top: GPU compute substep; the purple stages are the
+part that differs between the four methods under study. Middle: per-frame
+fluid$\to$debris coupling (orange). Bottom: screen-space rendering (green).}
+\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Two-Way Fluid--Debris Coupling}
+\label{sec:coupling}
+Movable debris (crates, trees, houses) are axis-aligned boxes sharing one code path;
+kinds differ only in extent and mass (8, 6, and 5000\,kg for crate, tree,
+house). When a particle penetrates a box, it is pushed out along the axis of least
+penetration and that velocity component is reflected with damping 0.3. The same
+event gives the box a reaction impulse
+\begin{equation}
+J = -m_p\,(v^{\text{new}}-v^{\text{old}}),
+\end{equation}
+along that axis, where $m_p$ is the particle mass. Many particles may strike the
+same object concurrently, so impulses must be accumulated atomically. WGSL has no
+floating-point atomics, so $J$ is encoded as a 32-bit signed integer scaled by
+$10^{3}$ and accumulated with \texttt{atomicAdd}. The accumulator (three
+integers per object, up to 16 objects) is cleared before a frame's substeps and
+copied to a staging buffer afterwards. Once per frame the CPU reads this small
+buffer back, divides by the simulated frame time to obtain force, and advances
+each object with semi-implicit Euler, with a speed clamp, light damping, and floor
+and wall constraints. The updated debris array is then re-uploaded.
+
+This is cheaper to implement than boundary-particle coupling
+\cite{akinci2012}, but it has costs that we measure and discuss: the per-frame
+read-back is a GPU/CPU synchronisation point (Section~\ref{sec:results}), objects
+are boxes with no rotation, and impulses accumulated across a whole frame's
+substeps are applied at once, which can cause velocity jumps for light objects.
+We mitigate the latter with larger masses, speed clamps, and damping.
+
+\subsection{Flood Impact Metric}
+\label{sec:impact}
+Each object records its spawn distance from the dam wall, its displacement, and its
+\emph{peak force}, the largest single-frame force it has experienced. Peak force is
+used rather than displacement alone because heavy houses barely move yet are still
+loaded. An object is \emph{Damaged} or \emph{Destroyed} when peak force passes
+kind-specific thresholds (trees 1.2/6.0\,kN, crates 2.5/9.0\,kN, houses
+8.0/20.0\,kN) or when displacement exceeds 0.5\,m or 1.5\,m. The thresholds are
+editable sliders in the interface and were \emph{tuned empirically by logging
+peak forces during dam-break runs}. They are in simulation force units and are not
+calibrated to real material strengths. Objects are listed nearest-to-dam first, with
+a time-series plot of destroyed count, so that the gradient of damage with
+distance is visible. A translucent ring on the floor marks the destruction radius,
+and damaged objects are tinted toward char colours.
+
+\subsection{Screen-Space Fluid Rendering}
+\label{sec:render}
+Rendering follows \cite{vanderlaan2009} with a bilateral filter in place of
+curvature flow.
+\begin{enumerate}
+  \item \emph{Depth splat}: particles are rendered as spheres of radius 0.08\,m
+  into a floating-point depth target with a sentinel for empty pixels.
+  \item \emph{Bilateral blur}: a separable filter (horizontal then vertical;
+  radius 6\,px, $\sigma_s=3$\,px, $\sigma_r=0.08$\,m) with weights
+  $w=\exp\!\left(-\tfrac{\delta^2}{2\sigma_s^2}\right)\exp\!\left(-\tfrac{\Delta d^2}{2\sigma_r^2}\right)$
+  smooths the surface while the range term prevents blending across depth
+  discontinuities.
+  \item \emph{Normals} are reconstructed from the smoothed depth.
+  \item \emph{Shading} mixes a refracted lookup of a captured background image,
+  offset by $0.025\,\mathbf{n}_{xy}$ in screen space, with a deep/shallow water
+  tint, then blends in a sky colour reflection weighted by
+  $F=(1-\mathbf{n}\cdot\mathbf{v})^3$, a Schlick-style \cite{schlick1994}
+  Fresnel approximation, scaled by 0.6. This is an artistic approximation, not
+  a physically exact Fresnel evaluation, and the refraction is a screen-space
+  offset rather than ray-traced.
+  \item \emph{Vorticity overlay} (optional): the force pass also stores per-particle
+  vorticity magnitude $\sum_j \lVert (\mathbf{v}_j-\mathbf{v}_i)\times\nabla W\rVert\, m/\rho_j$,
+  which is rendered into a texture and mapped through a four-stop colour ramp,
+  blended at 75\% over the shaded water.
+\end{enumerate}
+A flat-shaded billboard point-sprite view is also provided as a debugging mode.
+
+\subsection{Interaction}
+The orbit camera, pause, reset, time-scale, and view toggles are keyboard- and
+mouse-driven. Right-click casts a ray from the camera through the cursor to the floor
+plane and places a box barricade (up to 8, oldest replaced). Debris of a selected
+kind can be placed similarly (up to 16). A settings panel exposes live
+timing, a four-way neighbour-search toggle, scenario sliders (particle spacing, dam width and
+height fraction), and damage thresholds; changing particle count rebuilds
+all GPU buffers.
+
+\section{Implementation}
+The application is written in Rust (edition 2024) using \texttt{wgpu} for
+the graphics/compute abstraction, \texttt{winit} for windowing, and
+\texttt{egui} for the interface. All compute and render kernels are WGSL, so the
+same code can target Metal, Vulkan or Direct3D~12 through \texttt{wgpu}; we
+evaluate only Metal on Apple silicon. Host and shader structures are kept in
+agreement with fixed-size compile-time assertions (e.g.\ the 64-byte
+simulation-parameter block and 48-byte debris record) because a layout mismatch
+silently corrupts every kernel that reads the buffer. The compute workgroup size is
+64 threads. The four strategies share one set of ping-pong particle buffers and one debris/barricade binding set. Reset and rebuild require re-creating buffers with the
+\texttt{COPY\_DST} usage flag, which was the cause of one crash we encountered
+during development.
+
+\section{Experimental Setup}
+\label{sec:setup}
+\paragraph{Hardware and software} Apple M2 laptop (unified memory), Metal backend
+through \texttt{wgpu} 30, release build, one run of the full suite
+(\texttt{cargo run --release -- --bench}). No other tuning was applied.
+
+\paragraph{Scenario} The default dam break of Table~\ref{tab:params}: a water column
+in a $10\times6\times3$\,m domain with the pre-placed debris scene present and
+barricades absent. The initial particle jitter uses a fixed random seed, so all
+strategies and all runs start from the same state. Particle spacings
+0.20, 0.16, 0.12, 0.10, 0.09 and 0.07\,m give 4{,}004, 7{,}488, 19{,}404, 35{,}046,
+45{,}240 and 98{,}952 particles ($22\text{k}$ to $479\text{k}$ grid cells).
+
+\paragraph{Timing protocol} For each (size, method) pair a fresh simulation runs
+5 warm-up steps, then 40 individually timed \emph{steps}. A step is one rendered
+frame's worth of simulation, i.e.\ \textbf{8 substeps}, submitted and followed by a
+blocking device poll so that GPU time is included. The timed window therefore covers
+simulated time $0.04$--$0.36$\,s (the column collapsing). We report the mean and
+sample standard deviation over the 40 steps. Rendering and the debris read-back are
+excluded. The naive method was run only up to 35{,}046 particles, because its step
+time reaches 0.7\,s there.
+
+\paragraph{Build-vs-physics split} We separately time 40 repetitions of the
+neighbour-structure build alone (all passes before density, including M4's gather,
+for 8 substeps, with no physics). \emph{Physics time} is reported as step time minus
+build time. This is an approximation, since the two are measured in separate
+submissions on the same particle state and the GPU may overlap or stall work
+differently in the combined run. We did not use GPU timestamp queries.
+
+\paragraph{Accuracy protocol} For 7{,}488 and 19{,}404 particles, each strategy is run
+for 100 steps (800 substeps, 0.8\,s of simulated time at $\Delta t=10^{-3}$\,s) from the
+same state and compared with M1 at steps 25, 50 and 100 using the aggregate
+statistics in Table~\ref{tab:acc}, plus the RMS per-particle position difference
+where particle order is preserved (M2, M3; not M4, whose buffer is permuted).
+Adaptive $\Delta t$ is not used.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Step Time and Scaling}
+Table~\ref{tab:bench} and Fig.~\ref{fig:bench} give step times. All three grid
+methods beat the naive loop at every size, by 4.9$\times$ (M2, 4{,}004 particles) up
+to 49.5$\times$ (M2) and 89.9$\times$ (M4) at 35{,}046. A log--log least-squares fit of
+step time against particle count gives an empirical exponent of 1.79 for M1 (below
+the theoretical 2 because fixed per-step overheads dominate at small $n$), 0.76 for
+M2, 0.74 for M3, and 0.59 for M4. These are fitted over six points (four for M1) and
+describe this range, not asymptotic behaviour. The ordering M4 $<$ M3 $\le$ M2 in
+step time holds at every size. At 98{,}952 particles M4 sustains 53.5 steps/s
+(about 428 substeps/s), M3 29.9 steps/s and M2 28.0 steps/s. Run-to-run noise is
+small: the standard deviation is 3--8\% of the mean for the grid methods and 4\% for
+M1 at its largest size, much smaller than the M4 advantage at large $n$ but of
+similar size to the M2--M3 gap (Section~\ref{sec:disc}).
+
+\begin{table*}[t]
+\caption{Mean step time $\pm$ standard deviation over 40 steps (ms; one step = 8
+substeps), Apple M2. Speed-up columns are relative to M1 (naive) where run.}
+\label{tab:bench}
+\centering
+\begin{tabular}{@{}rrrrrrrr@{}}
+\toprule
+Particles & M1 naive & M2 bitonic & M3 counting & M4 count+reorder & M2/M1 & M4/M1 & M2$\div$M4 \\
+\midrule
+4{,}004  & 15.36 $\pm$ 0.20 & 3.14 $\pm$ 0.18 & 3.13 $\pm$ 0.24 & 2.73 $\pm$ 0.13 & 4.9$\times$ & 5.6$\times$ & 1.15$\times$ \\
+7{,}488  & 34.68 $\pm$ 0.51 & 4.33 $\pm$ 0.27 & 4.05 $\pm$ 0.31 & 3.22 $\pm$ 0.16 & 8.0$\times$ & 10.8$\times$ & 1.35$\times$ \\
+19{,}404 & 215.13 $\pm$ 0.97 & 8.66 $\pm$ 0.39 & 7.60 $\pm$ 0.40 & 5.12 $\pm$ 0.29 & 24.8$\times$ & 42.0$\times$ & 1.69$\times$ \\
+35{,}046 & 701.08 $\pm$ 28.44 & 14.16 $\pm$ 0.68 & 12.63 $\pm$ 0.66 & 7.80 $\pm$ 0.29 & 49.5$\times$ & 89.9$\times$ & 1.82$\times$ \\
+45{,}240 & --- & 17.41 $\pm$ 0.98 & 15.88 $\pm$ 1.06 & 9.35 $\pm$ 0.41 & --- & --- & 1.86$\times$ \\
+98{,}952 & --- & 35.75 $\pm$ 2.15 & 33.48 $\pm$ 2.22 & 18.70 $\pm$ 0.94 & --- & --- & 1.91$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.98\columnwidth, height=6.2cm,
+  xmode=log, ymode=log,
+  xlabel={Particles}, ylabel={Step time (ms)},
+  xtick={4004,19404,98952}, xticklabels={4k,19k,99k},
+  legend pos=north west, legend cell align=left, legend style={font=\scriptsize},
+  grid=both, minor grid style={gray!10}, major grid style={gray!30},
+  every axis plot/.append style={thick, mark size=2.2pt}
+]
+\addplot[red, mark=square*] coordinates {(4004,15.3601) (7488,34.6751) (19404,215.1285) (35046,701.0848)};
+\addlegendentry{M1 naive}
+\addplot[blue, mark=*] coordinates {(4004,3.1406) (7488,4.3324) (19404,8.6618) (35046,14.1594) (45240,17.4104) (98952,35.7478)};
+\addlegendentry{M2 bitonic}
+\addplot[green!50!black, mark=triangle*] coordinates {(4004,3.1313) (7488,4.0493) (19404,7.6014) (35046,12.6304) (45240,15.8755) (98952,33.4771)};
+\addlegendentry{M3 counting}
+\addplot[orange!90!black, mark=diamond*] coordinates {(4004,2.7277) (7488,3.2186) (19404,5.1187) (35046,7.7987) (45240,9.3524) (98952,18.6999)};
+\addlegendentry{M4 counting + reorder}
+\end{axis}
+\end{tikzpicture}
+\caption{Step time (8 substeps) versus particle count, log--log. M1 was not run
+above 35{,}046 particles. Error bars (std.\ dev.) are smaller than the markers
+except for M1 at 35{,}046.}
+\label{fig:bench}
+\end{figure}
+
+\subsection{Where the Time Goes: Build versus Physics}
+Table~\ref{tab:split} and Fig.~\ref{fig:split} separate the build from the
+density/force work.
+
+\begin{table}[t]
+\caption{Build and physics time per step (ms; 8 substeps). Physics = step $-$ build.
+M4's build includes the gather pass.}
+\label{tab:split}
+\centering
+\small
+\begin{tabular}{@{}rlrrr@{}}
+\toprule
+Particles & Method & Build & Physics & Build share \\
+\midrule
+19{,}404 & M2 & 2.70 & 5.97 & 31\% \\
+         & M3 & 1.71 & 5.89 & 23\% \\
+         & M4 & 2.01 & 3.10 & 39\% \\
+\midrule
+98{,}952 & M2 & 7.53 & 28.22 & 21\% \\
+         & M3 & 5.21 & 28.27 & 16\% \\
+         & M4 & 6.13 & 12.57 & 33\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar stacked, width=0.98\columnwidth, height=5.6cm, bar width=11pt,
+  ylabel={Time per step (ms)},
+  symbolic x coords={a1,a2,a3,gap,b1,b2,b3},
+  xtick={a1,a2,a3,b1,b2,b3},
+  xticklabels={M2,M3,M4,M2,M3,M4},
+  enlarge x limits=0.1,
+  legend style={at={(0.02,0.98)},anchor=north west,font=\scriptsize},
+  ymajorgrids, major grid style={gray!30}, ymin=0
+]
+\addplot[fill=purple!45] coordinates {(a1,2.70) (a2,1.71) (a3,2.01) (b1,7.53) (b2,5.21) (b3,6.13)};
+\addplot[fill=blue!35] coordinates {(a1,5.97) (a2,5.89) (a3,3.10) (b1,28.22) (b2,28.27) (b3,12.57)};
+\legend{Neighbour build, Density + force}
+\end{axis}
+\end{tikzpicture}
+\caption{Build versus physics time per step for the three grid methods:
+left group 19{,}404 particles, right group 98{,}952 particles.}
+\label{fig:split}
+\end{figure}
+
+\emph{Build algorithm (M2 vs.\ M3).} The counting-sort build is faster than the
+bitonic build at every size from 19{,}404 particles up (1.58$\times$ at 19{,}404,
+1.44$\times$ at 98{,}952), as expected from $O(n{+}C)$ versus $O(N\log^2N)$ work and
+6 versus 153 dispatches per substep at the largest size. At 4{,}004 particles the
+builds are equal within noise. The saving, however, is only 2.3\,ms of a 35.7\,ms step
+at 98{,}952 particles, because the build is only 21\% of the M2 step: total step time
+improves by only 1.07$\times$ (1.14$\times$ at 19{,}404 particles). Physics time is
+identical between M2 and M3 (28.2 vs.\ 28.3\,ms), as it should be, since they
+produce the same tables and run the same shaders.
+
+\emph{Data layout (M3 vs.\ M4).} Reordering adds about 0.9\,ms to the build at
+98{,}952 particles but reduces density/force time from 28.3 to 12.6\,ms
+(2.2$\times$), a net 1.79$\times$ step-time improvement over M3 and 1.91$\times$ over
+M2. The gain grows with $n$ (1.15$\times$ at 4{,}004, 1.49$\times$ at 19{,}404,
+1.79$\times$ at 98{,}952, relative to M3). Because we only changed the data layout and
+removed the index indirection, the improvement is consistent with better memory
+locality in the neighbour loops, but we did not confirm this with hardware counters
+or an experiment that separates the two effects (e.g.\ reordering while keeping the
+indirection).
+
+\subsection{Memory}
+Table~\ref{tab:mem} gives the logical auxiliary storage beyond the two particle
+buffers (each $48n$ bytes). M2 uses the least despite padding to a power of two,
+M3 adds a rank array and a counter array, and M4 adds a full third particle copy.
+M4 therefore needs $2.4\times$ M2's auxiliary memory and, together with the
+ping-pong buffers, 1.3$\times$ M3's total particle-related storage at 98{,}952
+particles. These are logical sizes; the implementation allocates the padded
+buffers for all strategies.
+
+\begin{table}[t]
+\caption{Logical auxiliary memory per method (MB), excluding the two particle
+ping-pong buffers (9.5\,MB at 98{,}952 particles).}
+\label{tab:mem}
+\centering
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+Particles & M2 bitonic & M3 counting & M4 count+reorder \\
+\midrule
+19{,}404 & 1.05 & 1.42 & 2.35 \\
+98{,}952 & 4.88 & 6.94 & 11.69 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Numerical Agreement with the Naive Baseline}
+Table~\ref{tab:acc} compares the strategies at step 100 (0.8\,s) for 19{,}404
+particles. The aggregate statistics agree closely: mean height within 0.1\%, mean
+$x$ position within 0.2\,mm, the 95th-percentile $x$ position (a proxy for the flow
+front) within 6\,mm, per-particle kinetic energy within 0.2\% and mean density within
+0.1\% of M1. At steps 25 and 50 the aggregates are identical to the reported digits
+for all four methods; at 7{,}488 particles the picture is the same (up to
+0.1\% in kinetic energy and 0.2\% in front position at step 100). The largest relative
+deviation we observed in any aggregate is 0.5\% (front position, 19{,}404 particles).
+
+Per-particle trajectories are a different matter. The RMS position difference to M1
+is at most $1.1\times10^{-5}$\,m at step 50 but 0.084\,m at step 100 for M2 and 0.083\,m for M3.
+This is about 0.7 particle spacings, so individual particles do diverge during the
+splash even though the bulk flow statistics do not. The neighbour sets are
+identical in exact arithmetic, so the likely cause is the different floating-point
+summation order (different traversal order in M1 and, for M3, non-deterministic
+within-cell order) amplified by the chaotic splash. We did not verify this with a
+double-precision reference. The extreme statistic, maximum density, varies more
+(3{,}697 to 4{,}030\,kg/m$^3$ at step 100). Note also that all methods show mean
+densities near $1.86\rho_0$ at this time, which indicates strong compression and
+is a limitation of the weakly compressible model rather than of any method
+(Section~\ref{sec:limits}).
+
+\begin{table}[t]
+\caption{Agreement with M1 at step 100 (0.8\,s simulated), 19{,}404 particles.
+KE is kinetic energy per particle with unit mass weighting (J/kg); $\bar\rho$ is
+mean density; RMS is the per-particle position difference to M1 (NA for M4, whose
+particle order is permuted).}
+\label{tab:acc}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Method & $\bar y$ (m) & $x_{95}$ (m) & KE & $\bar\rho$ & RMS (m) \\
+\midrule
+M1 naive & 0.3352 & $-1.2213$ & 6.060 & 1856.4 & 0 \\
+M2 bitonic & 0.3353 & $-1.2252$ & 6.054 & 1855.8 & 0.084 \\
+M3 counting & 0.3352 & $-1.2270$ & 6.051 & 1857.2 & 0.083 \\
+M4 count+reorder & 0.3355 & $-1.2247$ & 6.064 & 1855.7 & NA \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Discussion and Recommendations}
+\label{sec:disc}
+\emph{Naive} is only reasonable for a few thousand particles or as a correctness
+oracle. \emph{Grid methods} are essential beyond that: at 35{,}046 particles M1
+takes 0.7\,s per step, about 1.4 steps per second. \emph{Between M2 and M3}, the
+counting sort is the better algorithm and cheaper to dispatch (6 versus up to 153
+passes), but it is a modest overall gain (1.00--1.14$\times$ in step time here; the M2--M3 gap
+is at the edge of the measurement noise at the smallest sizes), and it gives up
+run-to-run determinism within a cell. \emph{Reordering} (M4) was the single most
+effective optimisation we tried, and its benefit increases with problem size,
+but it costs 2.4$\times$ the auxiliary memory of M2. On a memory-constrained device
+or for very large $n$, that trade should be re-evaluated; at our largest size the extra
+7\,MB is small. If a fourth lever is wanted, the single-thread block scan in M3/M4 and
+the per-substep full re-sort (no Verlet lists, no temporal coherence) are the obvious
+places to look.
+
+\subsection{Cost of Coupling and Rendering}
+We did not benchmark the debris read-back or the rendering passes and make no
+quantitative claim about them. The per-frame read-back is a GPU/CPU synchronisation
+point, and we observed lower interactive frame rates with debris enabled.
+
+\subsection{Qualitative Behaviour}
+In our interactive runs the column collapses, splashes and settles, with no NaNs
+over more than 60\,s of simulated time at the default configuration. In the debris
+scene, trees and crates were swept several metres while houses (mass 5000\,kg)
+stayed anchored. The accuracy study above also found zero non-finite values for all
+four methods over 0.8\,s.
+
+\section{Threats to Validity and Limitations}
+\label{sec:limits}
+\begin{itemize}
+  \item \textbf{One device, one scenario.} All numbers are from one Apple M2 and one
+  dam-break configuration. Ratios between methods may differ on discrete GPUs with
+  different memory hierarchies, subgroup support, atomics throughput or dispatch
+  overhead. We make no claim about other hardware.
+  \item \textbf{Single run, early-time window.} Each configuration was measured once
+  (40 steps), with no repeated independent runs, and the timed window is the first 0.36\,s
+  of simulated time, when the particle distribution is changing quickly. Later, more
+  spread-out states could favour different methods.
+  \item \textbf{Build/physics split is approximate} (separate submissions, no GPU
+  timestamps), and per-step times include a fixed per-submission overhead that
+  affects small problems more.
+  \item \textbf{Mechanism not isolated.} We attribute M4's gain to memory locality
+  and removal of indirection, but did not separate them or read hardware counters.
+  \item \textbf{No quantitative physical validation.} We did not compare against
+  experimental dam-break data or another solver. Agreement between methods shows
+  that they implement the same equations, not that the equations match reality.
+  \item \textbf{Weak compressibility.} Mean density reaches about $1.86\rho_0$ by
+  0.8\,s at the default stiffness. Incompressible methods \cite{ihmsen2014} would
+  be more appropriate for quantitative work.
+  \item \textbf{Empirical damage model.} The thresholds are tuned to this scene, in
+  uncalibrated simulation units, and depend on particle resolution.
+  \item \textbf{Simple coupling.} Non-rotating boxes with a synchronous per-frame read-back.
+  \item \textbf{Scope relative to VR.} The original proposal targeted a CUDA,
+  DirectX~12/Unity and OpenXR pipeline at 90\,FPS and 60{,}000+ particles. We dropped
+  stereo VR output (no headset or runtime on the development machine). The solver
+  step alone takes 18.7\,ms at 98{,}952 particles with M4 (9.4\,ms at 45{,}240), but we did
+  not measure combined simulation and rendering, so we make no 90\,FPS claim.
+\end{itemize}
+Future work: GPU timestamp profiling, a parallel scan for large grids, a radix-sort
+variant and cell-order (Morton) keys, temporal coherence between substeps,
+non-blocking debris read-back, an incompressible solver, additional hardware, and
+validation against measured dam-break data.
+
+\section{Conclusion}
+We compared four GPU neighbour-search methods in one SPH solver under identical
+physics. All grid-based methods are one to two orders of magnitude faster than the
+naive loop beyond a few thousand particles. A counting-sort build is faster than a
+bitonic build but changes total step time only modestly (about 1.07--1.14$\times$ here), while
+reordering particle data into cell order was the largest single improvement
+(1.9$\times$ at 98{,}952 particles), at 2.4$\times$ the auxiliary memory. All four methods
+reproduce the naive baseline's aggregate flow statistics to within about 0.5\% over
+0.8\,s, though individual trajectories diverge. These findings come from one device
+and one scenario, and should be reproduced on other hardware before being
+generalised.
+
+\section*{Acknowledgment}
+This work was developed as a coursework project combining Computer Graphics \&
+Virtual Reality and Parallel Architecture \& GPU Programming components.
+
+\begin{thebibliography}{00}
+\bibitem{monaghan1992} J.~J. Monaghan, ``Smoothed particle hydrodynamics,'' \emph{Annu. Rev. Astron. Astrophys.}, vol.~30, pp.~543--574, 1992.
+\bibitem{muller2003} M.~M\"uller, D.~Charypar, and M.~Gross, ``Particle-based fluid simulation for interactive applications,'' in \emph{Proc. ACM SIGGRAPH/Eurographics Symp. Comput. Animation}, 2003, pp.~154--159.
+\bibitem{becker2007} M.~Becker and M.~Teschner, ``Weakly compressible SPH for free surface flows,'' in \emph{Proc. ACM SIGGRAPH/Eurographics Symp. Comput. Animation}, 2007, pp.~209--217.
+\bibitem{ihmsen2014} M.~Ihmsen, J.~Orthmann, B.~Solenthaler, A.~Kolb, and M.~Teschner, ``SPH fluids in computer graphics,'' in \emph{Eurographics State of the Art Reports}, 2014, pp.~21--42.
+\bibitem{harada2007} T.~Harada, S.~Koshizuka, and Y.~Kawaguchi, ``Smoothed particle hydrodynamics on GPUs,'' in \emph{Proc. Comput. Graph. Int.}, 2007, pp.~63--70.
+\bibitem{green2010} S.~Green, ``Particle simulation using CUDA,'' NVIDIA, Santa Clara, CA, USA, Whitepaper, 2010.
+\bibitem{batcher1968} K.~E. Batcher, ``Sorting networks and their applications,'' in \emph{Proc. AFIPS Spring Joint Comput. Conf.}, 1968, pp.~307--314.
+\bibitem{vanderlaan2009} W.~J. van~der Laan, S.~Green, and M.~Sainz, ``Screen space fluid rendering with curvature flow,'' in \emph{Proc. ACM SIGGRAPH Symp. Interactive 3D Graph. Games}, 2009, pp.~91--98.
+\bibitem{tomasi1998} C.~Tomasi and R.~Manduchi, ``Bilateral filtering for gray and color images,'' in \emph{Proc. IEEE Int. Conf. Comput. Vis.}, 1998, pp.~839--846.
+\bibitem{akinci2012} N.~Akinci, M.~Ihmsen, G.~Akinci, B.~Solenthaler, and M.~Teschner, ``Versatile rigid-fluid coupling for incompressible SPH,'' \emph{ACM Trans. Graph.}, vol.~31, no.~4, pp.~62:1--62:8, 2012.
+\bibitem{schlick1994} C.~Schlick, ``An inexpensive BRDF model for physically-based rendering,'' \emph{Comput. Graph. Forum}, vol.~13, no.~3, pp.~233--246, 1994.
+\bibitem{cormen2009} T.~H. Cormen, C.~E. Leiserson, R.~L. Rivest, and C.~Stein, \emph{Introduction to Algorithms}, 3rd ed. Cambridge, MA, USA: MIT Press, 2009, sec.~8.2.
+\bibitem{blelloch1990} G.~E. Blelloch, ``Prefix sums and their applications,'' Carnegie Mellon Univ., Pittsburgh, PA, USA, Tech. Rep. CMU-CS-90-190, 1990.
+\bibitem{ihmsen2011} M.~Ihmsen, N.~Akinci, M.~Becker, and M.~Teschner, ``A parallel SPH implementation on multi-core CPUs,'' \emph{Comput. Graph. Forum}, vol.~30, no.~1, pp.~99--112, 2011.
+\bibitem{courant1928} R.~Courant, K.~Friedrichs, and H.~Lewy, ``\"Uber die partiellen Differenzengleichungen der mathematischen Physik,'' \emph{Math. Ann.}, vol.~100, pp.~32--74, 1928.
+\end{thebibliography}
+
+\end{document}

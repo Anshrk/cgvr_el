@@ -1,4 +1,4 @@
-use rand::RngExt;
+use rand::{RngExt, SeedableRng};
 
 use crate::sim::params::SimParams;
 
@@ -48,7 +48,9 @@ impl Default for DamBreakConfig {
 /// in the dam-break scenario. Returns the generated particles; `params` is
 /// updated in-place with the resulting exact particle count.
 pub fn init_dam_break(params: &mut SimParams, config: &DamBreakConfig) -> Vec<Particle> {
-    let mut rng = rand::rng();
+    // Fixed seed: identical initial conditions for every run, which the
+    // multi-strategy benchmark/accuracy comparison relies on.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
     let spacing = config.spacing;
 
     let [min_x, min_y, min_z] = params.domain_min;

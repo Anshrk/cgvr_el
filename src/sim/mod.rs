@@ -70,6 +70,69 @@ fn make_pipeline(
     })
 }
 
+/// Pipeline with pipeline-overridable constants (WGSL `override`).
+fn make_pipeline_with_constants(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    entry_point: &str,
+    constants: &[(&str, f64)],
+) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        module,
+        entry_point: Some(entry_point),
+        compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+        cache: None,
+    })
+}
+
+/// The four interchangeable neighbor-search strategies compared in the paper.
+/// All four evaluate identical SPH physics; they differ only in how each
+/// particle finds the neighbors within one smoothing radius.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NeighborSearch {
+    /// M1: every particle loops over all n particles, O(n^2).
+    Naive,
+    /// M2: uniform grid (cell = h), cell keys sorted with a bitonic network.
+    BitonicGrid,
+    /// M3: uniform grid built with an atomic histogram + prefix scan + scatter
+    /// (counting sort), no comparison sort.
+    CountingGrid,
+    /// M4: M3 plus a pass that physically reorders the particle array into
+    /// cell order, so neighbor loops read contiguous memory with no indirection.
+    CountingReordered,
+}
+
+impl NeighborSearch {
+    pub const ALL: [NeighborSearch; 4] = [
+        NeighborSearch::Naive,
+        NeighborSearch::BitonicGrid,
+        NeighborSearch::CountingGrid,
+        NeighborSearch::CountingReordered,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NeighborSearch::Naive => "naive",
+            NeighborSearch::BitonicGrid => "bitonic",
+            NeighborSearch::CountingGrid => "counting",
+            NeighborSearch::CountingReordered => "counting_reorder",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            NeighborSearch::Naive => NeighborSearch::BitonicGrid,
+            NeighborSearch::BitonicGrid => NeighborSearch::CountingGrid,
+            NeighborSearch::CountingGrid => NeighborSearch::CountingReordered,
+            NeighborSearch::CountingReordered => NeighborSearch::Naive,
+        }
+    }
+}
+
 /// Owns the SPH particle buffers (ping-ponged) and both neighbor-search
 /// pipelines, and drives one simulation step per frame.
 ///
@@ -83,7 +146,7 @@ fn make_pipeline(
 pub struct SphSim {
     pub params: SimParams,
     params_buffer: wgpu::Buffer,
-    use_grid: bool,
+    strategy: NeighborSearch,
     dam_config: DamBreakConfig,
     substeps_per_frame: u32,
     adaptive_dt: bool,
@@ -135,6 +198,27 @@ pub struct SphSim {
     integrate_grid_bind_group_a_to_b: wgpu::BindGroup,
     integrate_grid_bind_group_b_to_a: wgpu::BindGroup,
     grid_data_bind_group: wgpu::BindGroup,
+
+    // --- M3: counting-sort grid build ---
+    counting_clear_pipeline: wgpu::ComputePipeline,
+    counting_count_pipeline: wgpu::ComputePipeline,
+    counting_scan_blocks_pipeline: wgpu::ComputePipeline,
+    counting_scan_sums_pipeline: wgpu::ComputePipeline,
+    counting_scan_write_pipeline: wgpu::ComputePipeline,
+    counting_scatter_pipeline: wgpu::ComputePipeline,
+    counting_bind_group_a: wgpu::BindGroup,
+    counting_bind_group_b: wgpu::BindGroup,
+    counting_scan_blocks: u32,
+
+    // --- M4: particle-data reordering ---
+    reorder_pipeline: wgpu::ComputePipeline,
+    reorder_bind_group_a: wgpu::BindGroup,
+    reorder_bind_group_b: wgpu::BindGroup,
+    density_reordered_pipeline: wgpu::ComputePipeline,
+    integrate_reordered_pipeline: wgpu::ComputePipeline,
+    density_sorted_bind_group: wgpu::BindGroup,
+    integrate_sorted_to_a: wgpu::BindGroup,
+    integrate_sorted_to_b: wgpu::BindGroup,
 
     // Kept alive: bitonic_bind_groups borrow these via as_entire_binding at
     // creation time, but the buffers themselves must outlive the bind groups.
@@ -574,13 +658,171 @@ impl SphSim {
             "main",
         );
 
+        // ==================== M3: counting-sort grid build ====================
+        let cell_rank_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cell-rank"),
+            size: (particle_count.max(1) as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let counts_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cell-counts"),
+            size: (grid_info.total_cells as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let counting_scan_blocks = grid_info.total_cells.div_ceil(256);
+        let block_sums_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("block-sums"),
+            size: (counting_scan_blocks.max(1) as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let counting_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("counting_sort"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/counting_sort.wgsl").into()),
+        });
+        let counting_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("counting-bgl"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, false),
+                storage_entry(4, false),
+                storage_entry(5, false),
+                storage_entry(6, false),
+                storage_entry(7, false),
+                storage_entry(8, false),
+            ],
+        });
+        let counting_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("counting-layout"),
+            bind_group_layouts: &[Some(&counting_bgl)],
+            immediate_size: 0,
+        });
+        let counting_pipe = |label: &str, entry: &str| {
+            make_pipeline(device, label, &counting_layout, &counting_shader, entry)
+        };
+        let counting_clear_pipeline = counting_pipe("counting-clear", "clear_counts");
+        let counting_count_pipeline = counting_pipe("counting-count", "count_cells");
+        let counting_scan_blocks_pipeline = counting_pipe("counting-scan-blocks", "scan_blocks");
+        let counting_scan_sums_pipeline = counting_pipe("counting-scan-sums", "scan_block_sums");
+        let counting_scan_write_pipeline = counting_pipe("counting-scan-write", "scan_write");
+        let counting_scatter_pipeline = counting_pipe("counting-scatter", "scatter");
+        let make_counting_bg = |label: &str, particles: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &counting_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: grid_params_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: particles.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: cell_keys_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: cell_rank_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: counts_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: block_sums_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: cell_start_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: cell_end_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: particle_indices_buffer.as_entire_binding() },
+                ],
+            })
+        };
+        let counting_bind_group_a = make_counting_bg("counting-bg-a", &buffer_a);
+        let counting_bind_group_b = make_counting_bg("counting-bg-b", &buffer_b);
+
+        // ==================== M4: particle-data reordering ====================
+        let buffer_sorted = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particles-sorted"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let reorder_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("reorder"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/reorder.wgsl").into()),
+        });
+        let reorder_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("reorder-bgl"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, false),
+            ],
+        });
+        let reorder_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("reorder-layout"),
+            bind_group_layouts: &[Some(&reorder_bgl)],
+            immediate_size: 0,
+        });
+        let reorder_pipeline =
+            make_pipeline(device, "reorder-pipeline", &reorder_layout, &reorder_shader, "main");
+        let make_reorder_bg = |label: &str, src: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &reorder_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: grid_params_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: src.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: particle_indices_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: buffer_sorted.as_entire_binding() },
+                ],
+            })
+        };
+        let reorder_bind_group_a = make_reorder_bg("reorder-bg-a", &buffer_a);
+        let reorder_bind_group_b = make_reorder_bg("reorder-bg-b", &buffer_b);
+
+        let reordered = [("REORDERED", 1.0f64)];
+        let density_reordered_pipeline = make_pipeline_with_constants(
+            device,
+            "density-reordered-pipeline",
+            &density_grid_layout,
+            &density_grid_shader,
+            "main",
+            &reordered,
+        );
+        let integrate_reordered_pipeline = make_pipeline_with_constants(
+            device,
+            "integrate-reordered-pipeline",
+            &integrate_grid_layout,
+            &integrate_grid_shader,
+            "main",
+            &reordered,
+        );
+        let density_sorted_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("density-bg-sorted"),
+            layout: &density_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: buffer_sorted.as_entire_binding() },
+            ],
+        });
+        let make_integrate_sorted = |label: &str, dst: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &integrate_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: buffer_sorted.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: dst.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: barricade_count_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: barricade_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: debris_count_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: debris_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: debris_force_accum_buffer.as_entire_binding() },
+                ],
+            })
+        };
+        let integrate_sorted_to_a = make_integrate_sorted("integrate-bg-sorted-to-a", &buffer_a);
+        let integrate_sorted_to_b = make_integrate_sorted("integrate-bg-sorted-to-b", &buffer_b);
+
         // density_grid / integrate_grid group0 reuses the exact same
         // per-buffer bind groups as the naive path (same bgl, same bindings).
 
         Self {
             params,
             params_buffer,
-            use_grid: true,
+            strategy: NeighborSearch::BitonicGrid,
             dam_config,
             substeps_per_frame: DEFAULT_SUBSTEPS_PER_FRAME,
             adaptive_dt: true,
@@ -625,6 +867,25 @@ impl SphSim {
             integrate_grid_bind_group_b_to_a: integrate_bind_group_b_to_a,
             grid_data_bind_group,
 
+            counting_clear_pipeline,
+            counting_count_pipeline,
+            counting_scan_blocks_pipeline,
+            counting_scan_sums_pipeline,
+            counting_scan_write_pipeline,
+            counting_scatter_pipeline,
+            counting_bind_group_a,
+            counting_bind_group_b,
+            counting_scan_blocks,
+
+            reorder_pipeline,
+            reorder_bind_group_a,
+            reorder_bind_group_b,
+            density_reordered_pipeline,
+            integrate_reordered_pipeline,
+            density_sorted_bind_group,
+            integrate_sorted_to_a,
+            integrate_sorted_to_b,
+
             _bitonic_stage_buffers: bitonic_stage_buffers,
         }
     }
@@ -633,12 +894,43 @@ impl SphSim {
         self.params.particle_count
     }
 
-    pub fn using_grid(&self) -> bool {
-        self.use_grid
+    pub fn strategy(&self) -> NeighborSearch {
+        self.strategy
     }
 
+    pub fn set_strategy(&mut self, strategy: NeighborSearch) {
+        self.strategy = strategy;
+    }
+
+    /// Cycles naive -> bitonic -> counting -> counting+reorder (the `G` key).
     pub fn toggle_neighbor_search(&mut self) {
-        self.use_grid = !self.use_grid;
+        self.strategy = self.strategy.next();
+    }
+
+    /// Logical bytes of auxiliary storage the strategy needs beyond the two
+    /// ping-pong particle buffers (what a tight implementation must hold;
+    /// the allocated buffers are padded for the bitonic path).
+    pub fn neighbor_structure_bytes(&self) -> u64 {
+        let n = self.params.particle_count as u64;
+        let cells = self.grid_info.total_cells as u64;
+        let pad = self.grid_info.padded_particle_count as u64;
+        let particle = std::mem::size_of::<Particle>() as u64;
+        match self.strategy {
+            NeighborSearch::Naive => 0,
+            // keys + indices (padded) + start + end
+            NeighborSearch::BitonicGrid => 4 * pad * 2 + 4 * cells * 2,
+            // keys + rank + indices + counts + start + end + block sums
+            NeighborSearch::CountingGrid => {
+                4 * n * 3 + 4 * cells * 3 + 4 * self.counting_scan_blocks as u64
+            }
+            NeighborSearch::CountingReordered => {
+                4 * n * 3 + 4 * cells * 3 + 4 * self.counting_scan_blocks as u64 + particle * n
+            }
+        }
+    }
+
+    pub fn grid_cell_count(&self) -> u32 {
+        self.grid_info.total_cells
     }
 
     pub fn dam_config(&self) -> DamBreakConfig {
@@ -914,87 +1206,182 @@ impl SphSim {
         self.params.dt = (CFL_NUMBER * h / max_speed.max(1.0e-4)).clamp(DT_MIN, DT_MAX);
     }
 
-    fn substep(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        let workgroups = self.params.particle_count.div_ceil(WORKGROUP_SIZE);
+    /// Encodes the neighbor-structure build for the active strategy (no-op for
+    /// naive): everything that happens *before* density/force evaluation.
+    fn encode_build(&self, pass: &mut wgpu::ComputePass<'_>) {
+        let n = self.params.particle_count;
+        let workgroups = n.div_ceil(WORKGROUP_SIZE);
+        let padded_workgroups = self.grid_info.padded_particle_count.div_ceil(WORKGROUP_SIZE);
+        let cell_workgroups = self.grid_info.total_cells.div_ceil(WORKGROUP_SIZE);
+        let a = self.current_is_a;
 
-        if self.use_grid {
-            let padded_workgroups = self.grid_info.padded_particle_count.div_ceil(WORKGROUP_SIZE);
-            let cell_workgroups = self.grid_info.total_cells.div_ceil(WORKGROUP_SIZE);
+        match self.strategy {
+            NeighborSearch::Naive => {}
+            NeighborSearch::BitonicGrid => {
+                pass.set_pipeline(&self.hash_assign_pipeline);
+                pass.set_bind_group(
+                    0,
+                    if a { &self.hash_assign_bind_group_a } else { &self.hash_assign_bind_group_b },
+                    &[],
+                );
+                pass.dispatch_workgroups(padded_workgroups, 1, 1);
 
-            let hash_assign_bind_group = if self.current_is_a {
-                &self.hash_assign_bind_group_a
-            } else {
-                &self.hash_assign_bind_group_b
-            };
-            let density_bind_group = if self.current_is_a {
-                &self.density_grid_bind_group_a
-            } else {
-                &self.density_grid_bind_group_b
-            };
-            let integrate_bind_group = if self.current_is_a {
-                &self.integrate_grid_bind_group_a_to_b
-            } else {
-                &self.integrate_grid_bind_group_b_to_a
-            };
+                pass.set_pipeline(&self.bitonic_pipeline);
+                for bind_group in &self.bitonic_bind_groups {
+                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.dispatch_workgroups(padded_workgroups, 1, 1);
+                }
 
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("sph-grid-pass"),
-                timestamp_writes: None,
-            });
+                pass.set_pipeline(&self.cell_bounds_clear_pipeline);
+                pass.set_bind_group(0, &self.cell_bounds_bind_group, &[]);
+                pass.dispatch_workgroups(cell_workgroups, 1, 1);
 
-            pass.set_pipeline(&self.hash_assign_pipeline);
-            pass.set_bind_group(0, hash_assign_bind_group, &[]);
-            pass.dispatch_workgroups(padded_workgroups, 1, 1);
-
-            pass.set_pipeline(&self.bitonic_pipeline);
-            for bind_group in &self.bitonic_bind_groups {
-                pass.set_bind_group(0, bind_group, &[]);
+                pass.set_pipeline(&self.cell_bounds_pipeline);
+                pass.set_bind_group(0, &self.cell_bounds_bind_group, &[]);
                 pass.dispatch_workgroups(padded_workgroups, 1, 1);
             }
+            NeighborSearch::CountingGrid | NeighborSearch::CountingReordered => {
+                let bg = if a { &self.counting_bind_group_a } else { &self.counting_bind_group_b };
+                let block_workgroups = self.counting_scan_blocks.div_ceil(WORKGROUP_SIZE);
+                pass.set_bind_group(0, bg, &[]);
+                pass.set_pipeline(&self.counting_clear_pipeline);
+                pass.dispatch_workgroups(cell_workgroups, 1, 1);
+                pass.set_pipeline(&self.counting_count_pipeline);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+                pass.set_pipeline(&self.counting_scan_blocks_pipeline);
+                pass.dispatch_workgroups(block_workgroups, 1, 1);
+                pass.set_pipeline(&self.counting_scan_sums_pipeline);
+                pass.dispatch_workgroups(1, 1, 1);
+                pass.set_pipeline(&self.counting_scan_write_pipeline);
+                pass.dispatch_workgroups(block_workgroups, 1, 1);
+                pass.set_pipeline(&self.counting_scatter_pipeline);
+                pass.dispatch_workgroups(workgroups, 1, 1);
 
-            pass.set_pipeline(&self.cell_bounds_clear_pipeline);
-            pass.set_bind_group(0, &self.cell_bounds_bind_group, &[]);
-            pass.dispatch_workgroups(cell_workgroups, 1, 1);
-
-            pass.set_pipeline(&self.cell_bounds_pipeline);
-            pass.set_bind_group(0, &self.cell_bounds_bind_group, &[]);
-            pass.dispatch_workgroups(padded_workgroups, 1, 1);
-
-            pass.set_pipeline(&self.density_grid_pipeline);
-            pass.set_bind_group(0, density_bind_group, &[]);
-            pass.set_bind_group(1, &self.grid_data_bind_group, &[]);
-            pass.dispatch_workgroups(workgroups, 1, 1);
-
-            pass.set_pipeline(&self.integrate_grid_pipeline);
-            pass.set_bind_group(0, integrate_bind_group, &[]);
-            pass.set_bind_group(1, &self.grid_data_bind_group, &[]);
-            pass.dispatch_workgroups(workgroups, 1, 1);
-        } else {
-            let density_bind_group = if self.current_is_a {
-                &self.density_bind_group_a
-            } else {
-                &self.density_bind_group_b
-            };
-            let integrate_bind_group = if self.current_is_a {
-                &self.integrate_bind_group_a_to_b
-            } else {
-                &self.integrate_bind_group_b_to_a
-            };
-
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("sph-naive-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.density_pipeline);
-            pass.set_bind_group(0, density_bind_group, &[]);
-            pass.dispatch_workgroups(workgroups, 1, 1);
-
-            pass.set_pipeline(&self.integrate_pipeline);
-            pass.set_bind_group(0, integrate_bind_group, &[]);
-            pass.dispatch_workgroups(workgroups, 1, 1);
+                if self.strategy == NeighborSearch::CountingReordered {
+                    pass.set_pipeline(&self.reorder_pipeline);
+                    pass.set_bind_group(
+                        0,
+                        if a { &self.reorder_bind_group_a } else { &self.reorder_bind_group_b },
+                        &[],
+                    );
+                    pass.dispatch_workgroups(workgroups, 1, 1);
+                }
+            }
         }
+    }
+
+    fn substep(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let workgroups = self.params.particle_count.div_ceil(WORKGROUP_SIZE);
+        let a = self.current_is_a;
+
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("sph-pass"),
+            timestamp_writes: None,
+        });
+        self.encode_build(&mut pass);
+
+        match self.strategy {
+            NeighborSearch::Naive => {
+                pass.set_pipeline(&self.density_pipeline);
+                pass.set_bind_group(
+                    0,
+                    if a { &self.density_bind_group_a } else { &self.density_bind_group_b },
+                    &[],
+                );
+                pass.dispatch_workgroups(workgroups, 1, 1);
+
+                pass.set_pipeline(&self.integrate_pipeline);
+                pass.set_bind_group(
+                    0,
+                    if a { &self.integrate_bind_group_a_to_b } else { &self.integrate_bind_group_b_to_a },
+                    &[],
+                );
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+            NeighborSearch::BitonicGrid | NeighborSearch::CountingGrid => {
+                pass.set_pipeline(&self.density_grid_pipeline);
+                pass.set_bind_group(
+                    0,
+                    if a { &self.density_grid_bind_group_a } else { &self.density_grid_bind_group_b },
+                    &[],
+                );
+                pass.set_bind_group(1, &self.grid_data_bind_group, &[]);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+
+                pass.set_pipeline(&self.integrate_grid_pipeline);
+                pass.set_bind_group(
+                    0,
+                    if a {
+                        &self.integrate_grid_bind_group_a_to_b
+                    } else {
+                        &self.integrate_grid_bind_group_b_to_a
+                    },
+                    &[],
+                );
+                pass.set_bind_group(1, &self.grid_data_bind_group, &[]);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+            NeighborSearch::CountingReordered => {
+                pass.set_pipeline(&self.density_reordered_pipeline);
+                pass.set_bind_group(0, &self.density_sorted_bind_group, &[]);
+                pass.set_bind_group(1, &self.grid_data_bind_group, &[]);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+
+                pass.set_pipeline(&self.integrate_reordered_pipeline);
+                pass.set_bind_group(
+                    0,
+                    if a { &self.integrate_sorted_to_b } else { &self.integrate_sorted_to_a },
+                    &[],
+                );
+                pass.set_bind_group(1, &self.grid_data_bind_group, &[]);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+        }
+        drop(pass);
 
         self.current_is_a = !self.current_is_a;
+    }
+
+    /// Benchmark hook: encodes only the neighbor-structure build (no physics,
+    /// no buffer flip) once per substep of a frame, so build cost can be
+    /// separated from force/density cost.
+    pub fn encode_build_only(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("sph-build-only"),
+            timestamp_writes: None,
+        });
+        for _ in 0..self.substeps_per_frame {
+            self.encode_build(&mut pass);
+        }
+    }
+
+    /// Blocking readback of the whole current particle buffer (benchmark /
+    /// accuracy comparison). Order is the buffer order, which is a permutation
+    /// of the original particle order for the reordering strategy.
+    pub fn read_particles(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<Particle> {
+        let size = (self.params.particle_count as usize * std::mem::size_of::<Particle>())
+            as wgpu::BufferAddress;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("read-particles-staging"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_buffer_to_buffer(self.current_buffer(), 0, &staging, 0, size);
+        queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll failed");
+        rx.recv().expect("map callback").expect("map failed");
+        let data = slice.get_mapped_range().expect("not mapped");
+        let out: Vec<Particle> = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        staging.unmap();
+        out
     }
 
     /// Blocking CPU readback of the current particle buffer for development
