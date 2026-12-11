@@ -311,11 +311,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     position = debris_result[0];
     velocity = debris_result[1];
 
-    var out: Particle;
-    out.position = position;
-    out.velocity = velocity;
-    out.density = p_i.density;
-    out.pressure = p_i.pressure;
-    out.vorticity = vorticity;
-    particles_dst[i] = out;
+    // See forces_integrate.wgsl: built as a struct-literal expression, not a
+    // local `var out: Particle`, to avoid an invalid SPIR-V layout
+    // decoration on a Function-storage-class variable that strict Vulkan
+    // validation rejects (VUID-StandaloneSpirv-None-10684) but Metal never
+    // catches.
+    particles_dst[i] = Particle(position, p_i.density, velocity, p_i.pressure, vorticity);
 }

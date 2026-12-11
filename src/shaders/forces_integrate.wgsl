@@ -288,11 +288,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     position = debris_result[0];
     velocity = debris_result[1];
 
-    var out: Particle;
-    out.position = position;
-    out.velocity = velocity;
-    out.density = p_i.density;
-    out.pressure = p_i.pressure;
-    out.vorticity = vorticity;
-    particles_dst[i] = out;
+    // Built as a struct-literal expression, not a local `var out: Particle`,
+    // because `Particle` is also the host-shareable element type of the
+    // storage buffers below: a Function-storage-class local of that same
+    // type picks up the buffer type's explicit Offset layout decorations in
+    // naga's SPIR-V output, which the Vulkan spec forbids on Function
+    // variables. Metal never validates this (so it was invisible until
+    // tested on a real Vulkan backend); strict Vulkan validation layers
+    // reject it outright (VUID-StandaloneSpirv-None-10684).
+    particles_dst[i] = Particle(position, p_i.density, velocity, p_i.pressure, vorticity);
 }
