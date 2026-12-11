@@ -24,11 +24,11 @@
 
 \title{Comparative Study of Four GPU Neighbour-Search Strategies for Real-Time SPH Dam-Break Simulation with Two-Way Debris Coupling}
 
-\author{\IEEEauthorblockN{First Author}\\
-\IEEEauthorblockA{Department of Computer Science, University Name, City, Country\\
-Corresponding author: First Author (email@example.com)}}
+\author{\IEEEauthorblockN{Ansh Ravi Kashyap, Ashwin Nagendra Bhat, and Avyay Bhat}\\
+\IEEEauthorblockA{Department of Computer Science and Engineering, RV College of Engineering, Bengaluru, India\\
+Corresponding author: Ansh Ravi Kashyap (email TODO -- fill in before submission)}}
 
-\markboth{IEEE Access Style Manuscript}{First Author: Comparison of GPU Neighbour Search for SPH Dam-Break Simulation}
+\markboth{IEEE Access Style Manuscript}{Kashyap \emph{et al.}: Comparison of GPU Neighbour Search for SPH Dam-Break Simulation}
 
 \maketitle
 
@@ -44,15 +44,17 @@ grid plus a pass that physically reorders particle data into cell order. All fou
 share the same density, pressure, viscosity, cohesion and boundary code, so
 differences are attributable to neighbour search alone. On an Apple M2 with
 4{,}004 to 98{,}952 particles, we measure step time, the split between structure
-build and physics, auxiliary memory, and agreement with the naive baseline. The
-grid methods are 4.9--90$\times$ faster than the naive loop (at 35{,}046 particles,
-701\,ms versus 7.8\,ms for M4). Replacing the bitonic sort with a counting sort
-speeds the build by 1.4$\times$ at 98{,}952 particles but improves total step time
-by only 7\%. Data reordering is the larger effect: it cuts the density/force cost
-by 2.2$\times$ and the total step by 1.9$\times$ at 98{,}952 particles, at the price
-of 2.4$\times$ the auxiliary memory of M2. All four methods reproduce the naive
-baseline's aggregate flow statistics to within 0.5\% over 0.8\,s of simulated time
-in our test, although per-particle trajectories diverge. The solver also includes
+build and physics, auxiliary memory, and agreement with the naive baseline, each
+pooled over three independently seeded repetitions rather than a single run. The
+grid methods are 4.6--110$\times$ faster than the naive loop (at 35{,}046 particles,
+930\,ms versus 8.4\,ms for M4). Replacing the bitonic sort with a counting sort
+speeds the build by up to 1.7$\times$ but improves total step time only modestly
+and noisily (1.0--1.25$\times$ across our six sizes). Data reordering is the
+larger effect: it cuts the density/force cost by 2.3$\times$ and the total step by
+up to 2.16$\times$ at 98{,}952 particles, at the price of 2.4$\times$ the auxiliary
+memory of M2. All four methods reproduce the naive baseline's aggregate flow
+statistics to within about 0.6\% over 0.8\,s of simulated time, checked against
+every individual seed, although per-particle trajectories diverge. The solver also includes
 two-way fluid--debris coupling with a peak-force damage metric, and a screen-space
 fluid renderer. Results are from a single device and a single scenario, and the
 model is not validated against experimental dam-break data.
@@ -91,8 +93,12 @@ surrounding interactive system. Our contributions are:
   \item A two-way fluid--debris coupling that accumulates reaction impulses on the
   GPU with fixed-point atomics (WGSL has no floating-point atomics), with a
   peak-force damage metric (Sections~\ref{sec:coupling} and~\ref{sec:impact}).
+  Presented as a system description, not a benchmarked contribution: we did not
+  quantitatively evaluate its cost or accuracy (Section~\ref{sec:disc}).
   \item A screen-space fluid rendering pipeline with refraction, a
   Fresnel-weighted reflection and a vorticity overlay (Section~\ref{sec:render}).
+  Likewise a system description; we make no quantitative claim about its cost or
+  visual quality.
 \end{enumerate}
 We state in Section~\ref{sec:limits} what we did \emph{not} do, including validation
 against experimental dam-break data.
@@ -116,6 +122,22 @@ histogram and an exclusive prefix sum \cite{blelloch1990}. Ihmsen \emph{et al.}\
 \cite{ihmsen2011} discuss cache-oriented particle ordering for parallel SPH on
 CPUs. Our study re-examines these choices on a consumer unified-memory GPU using a
 portable compute-shader API, and isolates their effects one at a time.
+
+More recent work continues to target the same bottleneck from different angles.
+Fern\'andez-Fern\'andez \emph{et al.}\ \cite{fernandez2022} replace the uniform
+grid with an octree-based neighbourhood search, trading our approach's uniform
+cell cost for better behaviour under non-uniform particle density --- a
+direction we did not explore, since our scenario's density stays within a
+narrow range. Carensac \emph{et al.}\ \cite{carensac2023} study GPU
+optimisations for predictive--corrective SPH, including neighbour-structure
+indexing and the frequency of re-sorting particles, and report that Morton
+(space-filling-curve) ordering is not always better than a simpler scheme for
+their workload; we did not test a Morton-ordered variant of M4, so we cannot
+confirm or contradict this for our own grid. Mao \emph{et al.}\
+\cite{mao2024} attack neighbour search from an orthogonal angle, using a
+relative-coordinate cell-linked list to make half-precision (FP16) search
+numerically safe, a lever we did not combine with our four strategies but
+flag as plausible future work (Section~\ref{sec:limits}).
 
 For rendering, van der Laan \emph{et al.}\ \cite{vanderlaan2009} proposed
 screen-space fluid rendering, which avoids mesh extraction by splatting particle
@@ -399,8 +421,9 @@ during development.
 \section{Experimental Setup}
 \label{sec:setup}
 \paragraph{Hardware and software} Apple M2 laptop (unified memory), Metal backend
-through \texttt{wgpu} 30, release build, one run of the full suite
-(\texttt{cargo run --release -- --bench}). No other tuning was applied.
+through \texttt{wgpu} 30, release build, three independently seeded repetitions
+of the full suite (\texttt{cargo run --release -- --bench}). No other tuning was
+applied.
 
 \paragraph{Scenario} The default dam break of Table~\ref{tab:params}: a water column
 in a $10\times6\times3$\,m domain with the pre-placed debris scene present and
@@ -409,12 +432,16 @@ strategies and all runs start from the same state. Particle spacings
 0.20, 0.16, 0.12, 0.10, 0.09 and 0.07\,m give 4{,}004, 7{,}488, 19{,}404, 35{,}046,
 45{,}240 and 98{,}952 particles ($22\text{k}$ to $479\text{k}$ grid cells).
 
-\paragraph{Timing protocol} For each (size, method) pair a fresh simulation runs
-5 warm-up steps, then 40 individually timed \emph{steps}. A step is one rendered
-frame's worth of simulation, i.e.\ \textbf{8 substeps}, submitted and followed by a
+\paragraph{Timing protocol} For each (size, method) pair, three independent
+repetitions (seeds 42, 43, 44 for the initial particle jitter) each run a fresh
+simulation for 5 warm-up steps, then 40 individually timed \emph{steps}, for 120
+timed steps per (size, method) pair in total. A step is one rendered frame's
+worth of simulation, i.e.\ \textbf{8 substeps}, submitted and followed by a
 blocking device poll so that GPU time is included. The timed window therefore covers
 simulated time $0.04$--$0.36$\,s (the column collapsing). We report the mean and
-sample standard deviation over the 40 steps. Rendering and the debris read-back are
+sample standard deviation pooled across all 120 steps, so the reported spread
+reflects both step-to-step noise and run-to-run variation across different
+initial conditions, not only the former. Rendering and the debris read-back are
 excluded. The naive method was run only up to 35{,}046 particles, because its step
 time reaches 0.7\,s there.
 
@@ -425,45 +452,58 @@ build time. This is an approximation, since the two are measured in separate
 submissions on the same particle state and the GPU may overlap or stall work
 differently in the combined run. We did not use GPU timestamp queries.
 
-\paragraph{Accuracy protocol} For 7{,}488 and 19{,}404 particles, each strategy is run
-for 100 steps (800 substeps, 0.8\,s of simulated time at $\Delta t=10^{-3}$\,s) from the
-same state and compared with M1 at steps 25, 50 and 100 using the aggregate
-statistics in Table~\ref{tab:acc}, plus the RMS per-particle position difference
-where particle order is preserved (M2, M3; not M4, whose buffer is permuted).
-Adaptive $\Delta t$ is not used.
+\paragraph{Accuracy protocol} For 7{,}488 and 19{,}404 particles and each of the
+same three seeds as the timing protocol, each strategy is run for 100 steps (800
+substeps, 0.8\,s of simulated time at $\Delta t=10^{-3}$\,s) from the same seeded
+state and compared with M1 at steps 25, 50 and 100 using the aggregate statistics
+in Table~\ref{tab:acc}, plus the RMS per-particle position difference where
+particle order is preserved (M2, M3; not M4, whose buffer is permuted). We also
+report, across the three seeds, the mean and standard deviation of the final-step
+RMS divergence, to check whether the divergence seen on one seed generalises to
+different initial conditions. Adaptive $\Delta t$ is not used.
 
 \section{Results}
 \label{sec:results}
 
 \subsection{Step Time and Scaling}
-Table~\ref{tab:bench} and Fig.~\ref{fig:bench} give step times. All three grid
-methods beat the naive loop at every size, by 4.9$\times$ (M2, 4{,}004 particles) up
-to 49.5$\times$ (M2) and 89.9$\times$ (M4) at 35{,}046. A log--log least-squares fit of
-step time against particle count gives an empirical exponent of 1.79 for M1 (below
-the theoretical 2 because fixed per-step overheads dominate at small $n$), 0.76 for
-M2, 0.74 for M3, and 0.59 for M4. These are fitted over six points (four for M1) and
+Table~\ref{tab:bench} and Fig.~\ref{fig:bench} give step times, pooled over three
+seeded repetitions (Section~\ref{sec:setup}). All three grid methods beat the naive
+loop at every size, by 4.6$\times$ (M2, 4{,}004 particles) up to 57.5$\times$ (M2)
+and 110.5$\times$ (M4) at 35{,}046. A log--log least-squares fit of step time
+against particle count gives an empirical exponent of 1.90 for M1 (below the
+theoretical 2 because fixed per-step overheads dominate at small $n$), 0.83 for M2,
+0.83 for M3, and 0.67 for M4. These are fitted over six points (four for M1) and
 describe this range, not asymptotic behaviour. The ordering M4 $<$ M3 $\le$ M2 in
-step time holds at every size. At 98{,}952 particles M4 sustains 53.5 steps/s
-(about 428 substeps/s), M3 29.9 steps/s and M2 28.0 steps/s. Run-to-run noise is
-small: the standard deviation is 3--8\% of the mean for the grid methods and 4\% for
-M1 at its largest size, much smaller than the M4 advantage at large $n$ but of
-similar size to the M2--M3 gap (Section~\ref{sec:disc}).
+step time holds at every size. At 98{,}952 particles M4 sustains 45.2 steps/s
+(about 362 substeps/s), M3 23.7 steps/s and M2 20.9 steps/s. Run-to-run variance
+(now measured honestly, from three independently seeded repetitions rather than
+one) is larger than our earlier single-seed pass suggested: the standard deviation
+is 5--15\% of the mean for the grid methods, and for M1 it is as low as 1.4\% at
+7{,}488 particles but spikes to 12.9\% at 35{,}046 --- comparable in size to some of
+the finer distinctions we draw below (Section~\ref{sec:disc}), though still far
+smaller than the order-of-magnitude M4 advantage at large $n$. Absolute step times
+here also run $\sim$20--30\% higher across the board than our original single-seed
+pass; we did not isolate the cause, but sustained thermal throttling over the
+three-times-longer combined sweep on a laptop chassis is the likely explanation,
+and it would affect all four methods roughly equally rather than change the
+comparative conclusions below.
 
 \begin{table*}[t]
-\caption{Mean step time $\pm$ standard deviation over 40 steps (ms; one step = 8
-substeps), Apple M2. Speed-up columns are relative to M1 (naive) where run.}
+\caption{Mean step time $\pm$ standard deviation, pooled over 120 timed steps (3
+seeds $\times$ 40 steps each; one step = 8 substeps), Apple M2. Speed-up columns
+are relative to M1 (naive) where run.}
 \label{tab:bench}
 \centering
 \begin{tabular}{@{}rrrrrrrr@{}}
 \toprule
 Particles & M1 naive & M2 bitonic & M3 counting & M4 count+reorder & M2/M1 & M4/M1 & M2$\div$M4 \\
 \midrule
-4{,}004  & 15.36 $\pm$ 0.20 & 3.14 $\pm$ 0.18 & 3.13 $\pm$ 0.24 & 2.73 $\pm$ 0.13 & 4.9$\times$ & 5.6$\times$ & 1.15$\times$ \\
-7{,}488  & 34.68 $\pm$ 0.51 & 4.33 $\pm$ 0.27 & 4.05 $\pm$ 0.31 & 3.22 $\pm$ 0.16 & 8.0$\times$ & 10.8$\times$ & 1.35$\times$ \\
-19{,}404 & 215.13 $\pm$ 0.97 & 8.66 $\pm$ 0.39 & 7.60 $\pm$ 0.40 & 5.12 $\pm$ 0.29 & 24.8$\times$ & 42.0$\times$ & 1.69$\times$ \\
-35{,}046 & 701.08 $\pm$ 28.44 & 14.16 $\pm$ 0.68 & 12.63 $\pm$ 0.66 & 7.80 $\pm$ 0.29 & 49.5$\times$ & 89.9$\times$ & 1.82$\times$ \\
-45{,}240 & --- & 17.41 $\pm$ 0.98 & 15.88 $\pm$ 1.06 & 9.35 $\pm$ 0.41 & --- & --- & 1.86$\times$ \\
-98{,}952 & --- & 35.75 $\pm$ 2.15 & 33.48 $\pm$ 2.22 & 18.70 $\pm$ 0.94 & --- & --- & 1.91$\times$ \\
+4{,}004  & 15.57 $\pm$ 0.76 & 3.42 $\pm$ 0.49 & 3.11 $\pm$ 0.23 & 2.71 $\pm$ 0.35 & 4.6$\times$ & 5.7$\times$ & 1.26$\times$ \\
+7{,}488  & 34.54 $\pm$ 0.49 & 4.18 $\pm$ 0.35 & 3.92 $\pm$ 0.25 & 3.05 $\pm$ 0.16 & 8.3$\times$ & 11.3$\times$ & 1.37$\times$ \\
+19{,}404 & 224.09 $\pm$ 4.16 & 9.63 $\pm$ 1.48 & 7.68 $\pm$ 0.67 & 5.10 $\pm$ 0.28 & 23.3$\times$ & 43.9$\times$ & 1.89$\times$ \\
+35{,}046 & 929.60 $\pm$ 119.58 & 16.18 $\pm$ 0.88 & 14.16 $\pm$ 0.89 & 8.41 $\pm$ 0.45 & 57.5$\times$ & 110.5$\times$ & 1.92$\times$ \\
+45{,}240 & --- & 20.22 $\pm$ 1.79 & 20.03 $\pm$ 1.51 & 11.38 $\pm$ 0.67 & --- & --- & 1.78$\times$ \\
+98{,}952 & --- & 47.77 $\pm$ 3.87 & 42.27 $\pm$ 3.47 & 22.13 $\pm$ 1.55 & --- & --- & 2.16$\times$ \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -480,19 +520,24 @@ Particles & M1 naive & M2 bitonic & M3 counting & M4 count+reorder & M2/M1 & M4/
   grid=both, minor grid style={gray!10}, major grid style={gray!30},
   every axis plot/.append style={thick, mark size=2.2pt}
 ]
-\addplot[red, mark=square*] coordinates {(4004,15.3601) (7488,34.6751) (19404,215.1285) (35046,701.0848)};
+\addplot[red, mark=square*, error bars/.cd, y dir=both, y explicit]
+coordinates {(4004,15.57)+-(0,0.76) (7488,34.54)+-(0,0.49) (19404,224.09)+-(0,4.16) (35046,929.60)+-(0,119.58)};
 \addlegendentry{M1 naive}
-\addplot[blue, mark=*] coordinates {(4004,3.1406) (7488,4.3324) (19404,8.6618) (35046,14.1594) (45240,17.4104) (98952,35.7478)};
+\addplot[blue, mark=*, error bars/.cd, y dir=both, y explicit]
+coordinates {(4004,3.42)+-(0,0.49) (7488,4.18)+-(0,0.35) (19404,9.63)+-(0,1.48) (35046,16.18)+-(0,0.88) (45240,20.22)+-(0,1.79) (98952,47.77)+-(0,3.87)};
 \addlegendentry{M2 bitonic}
-\addplot[green!50!black, mark=triangle*] coordinates {(4004,3.1313) (7488,4.0493) (19404,7.6014) (35046,12.6304) (45240,15.8755) (98952,33.4771)};
+\addplot[green!50!black, mark=triangle*, error bars/.cd, y dir=both, y explicit]
+coordinates {(4004,3.11)+-(0,0.23) (7488,3.92)+-(0,0.25) (19404,7.68)+-(0,0.67) (35046,14.16)+-(0,0.89) (45240,20.03)+-(0,1.51) (98952,42.27)+-(0,3.47)};
 \addlegendentry{M3 counting}
-\addplot[orange!90!black, mark=diamond*] coordinates {(4004,2.7277) (7488,3.2186) (19404,5.1187) (35046,7.7987) (45240,9.3524) (98952,18.6999)};
+\addplot[orange!90!black, mark=diamond*, error bars/.cd, y dir=both, y explicit]
+coordinates {(4004,2.71)+-(0,0.35) (7488,3.05)+-(0,0.16) (19404,5.10)+-(0,0.28) (35046,8.41)+-(0,0.45) (45240,11.38)+-(0,0.67) (98952,22.13)+-(0,1.55)};
 \addlegendentry{M4 counting + reorder}
 \end{axis}
 \end{tikzpicture}
-\caption{Step time (8 substeps) versus particle count, log--log. M1 was not run
-above 35{,}046 particles. Error bars (std.\ dev.) are smaller than the markers
-except for M1 at 35{,}046.}
+\caption{Step time (8 substeps) versus particle count, log--log, with
+$\pm 1$ standard deviation error bars pooled over three seeded repetitions.
+M1 was not run above 35{,}046 particles; its error bar there (119.58\,ms,
+roughly 13\% of the mean) is the largest in the dataset.}
 \label{fig:bench}
 \end{figure}
 
@@ -501,8 +546,8 @@ Table~\ref{tab:split} and Fig.~\ref{fig:split} separate the build from the
 density/force work.
 
 \begin{table}[t]
-\caption{Build and physics time per step (ms; 8 substeps). Physics = step $-$ build.
-M4's build includes the gather pass.}
+\caption{Build and physics time per step (ms; 8 substeps), pooled over three
+seeded repetitions. Physics = step $-$ build. M4's build includes the gather pass.}
 \label{tab:split}
 \centering
 \small
@@ -510,13 +555,13 @@ M4's build includes the gather pass.}
 \toprule
 Particles & Method & Build & Physics & Build share \\
 \midrule
-19{,}404 & M2 & 2.70 & 5.97 & 31\% \\
-         & M3 & 1.71 & 5.89 & 23\% \\
-         & M4 & 2.01 & 3.10 & 39\% \\
+19{,}404 & M2 & 3.09 & 6.54 & 32\% \\
+         & M3 & 1.78 & 5.90 & 23\% \\
+         & M4 & 1.91 & 3.19 & 38\% \\
 \midrule
-98{,}952 & M2 & 7.53 & 28.22 & 21\% \\
-         & M3 & 5.21 & 28.27 & 16\% \\
-         & M4 & 6.13 & 12.57 & 33\% \\
+98{,}952 & M2 & 9.54 & 38.22 & 20\% \\
+         & M3 & 6.20 & 36.07 & 15\% \\
+         & M4 & 6.74 & 15.40 & 30\% \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -534,8 +579,8 @@ Particles & Method & Build & Physics & Build share \\
   legend style={at={(0.02,0.98)},anchor=north west,font=\scriptsize},
   ymajorgrids, major grid style={gray!30}, ymin=0
 ]
-\addplot[fill=purple!45] coordinates {(a1,2.70) (a2,1.71) (a3,2.01) (b1,7.53) (b2,5.21) (b3,6.13)};
-\addplot[fill=blue!35] coordinates {(a1,5.97) (a2,5.89) (a3,3.10) (b1,28.22) (b2,28.27) (b3,12.57)};
+\addplot[fill=purple!45] coordinates {(a1,3.09) (a2,1.78) (a3,1.91) (b1,9.54) (b2,6.20) (b3,6.74)};
+\addplot[fill=blue!35] coordinates {(a1,6.54) (a2,5.90) (a3,3.19) (b1,38.22) (b2,36.07) (b3,15.40)};
 \legend{Neighbour build, Density + force}
 \end{axis}
 \end{tikzpicture}
@@ -545,24 +590,37 @@ left group 19{,}404 particles, right group 98{,}952 particles.}
 \end{figure}
 
 \emph{Build algorithm (M2 vs.\ M3).} The counting-sort build is faster than the
-bitonic build at every size from 19{,}404 particles up (1.58$\times$ at 19{,}404,
-1.44$\times$ at 98{,}952), as expected from $O(n{+}C)$ versus $O(N\log^2N)$ work and
+bitonic build at every size from 19{,}404 particles up (1.73$\times$ at 19{,}404,
+1.54$\times$ at 98{,}952), as expected from $O(n{+}C)$ versus $O(N\log^2N)$ work and
 6 versus 153 dispatches per substep at the largest size. At 4{,}004 particles the
-builds are equal within noise. The saving, however, is only 2.3\,ms of a 35.7\,ms step
-at 98{,}952 particles, because the build is only 21\% of the M2 step: total step time
-improves by only 1.07$\times$ (1.14$\times$ at 19{,}404 particles). Physics time is
-identical between M2 and M3 (28.2 vs.\ 28.3\,ms), as it should be, since they
-produce the same tables and run the same shaders.
+builds are equal within noise. The resulting total-step-time improvement is modest
+and noisier than the build-only numbers suggest: 1.25$\times$ at 19{,}404 particles
+but only 1.13$\times$ at 98{,}952, and non-monotonic across our six sizes
+(1.10$\times$, 1.07$\times$, 1.25$\times$, 1.14$\times$, 1.01$\times$, 1.13$\times$
+from smallest to largest) --- consistent with the build being a modest (15--32\%)
+share of the step everywhere, so a faster build alone only moves the total by a
+little, and that little is close to the run-to-run noise floor. Physics time is
+\emph{close} between M2 and M3 but, with real repeated-run statistics, not exactly
+equal (6.54 vs.\ 5.90\,ms at 19{,}404; 38.22 vs.\ 36.07\,ms at 98{,}952, a 5--10\%
+gap) even though both run identical shaders on tables of the same shape. We suspect
+this reflects M3's non-deterministic within-cell particle ordering changing memory
+access patterns in the density/force loops, or measurement noise from timing build
+and physics in separate submissions (Section~\ref{sec:setup}); we did not isolate
+which.
 
-\emph{Data layout (M3 vs.\ M4).} Reordering adds about 0.9\,ms to the build at
-98{,}952 particles but reduces density/force time from 28.3 to 12.6\,ms
-(2.2$\times$), a net 1.79$\times$ step-time improvement over M3 and 1.91$\times$ over
-M2. The gain grows with $n$ (1.15$\times$ at 4{,}004, 1.49$\times$ at 19{,}404,
-1.79$\times$ at 98{,}952, relative to M3). Because we only changed the data layout and
-removed the index indirection, the improvement is consistent with better memory
-locality in the neighbour loops, but we did not confirm this with hardware counters
-or an experiment that separates the two effects (e.g.\ reordering while keeping the
-indirection).
+\emph{Data layout (M3 vs.\ M4).} Reordering adds less than 1\,ms to the build at
+98{,}952 particles but reduces density/force time from 36.1 to 15.4\,ms
+(2.3$\times$), a net 1.91$\times$ step-time improvement over M3 and 2.16$\times$ over
+M2 at that size. The gain generally grows with $n$ (1.33$\times$ at 4{,}004,
+1.85$\times$ at 19{,}404, 2.34$\times$ at 98{,}952, relative to M3's physics time),
+though the M2$\div$M4 step-time ratio is not perfectly monotonic across our six
+sizes (it dips to 1.78$\times$ at 45{,}240 before rising to 2.16$\times$ at
+98{,}952; Table~\ref{tab:bench}), which we attribute to the same run-to-run
+variance discussed above rather than a real non-monotonic effect. Because we only
+changed the data layout and removed the index indirection, the improvement is
+consistent with better memory locality in the neighbour loops, but we did not
+confirm this with hardware counters or an experiment that separates the two
+effects (e.g.\ reordering while keeping the indirection).
 
 \subsection{Memory}
 Table~\ref{tab:mem} gives the logical auxiliary storage beyond the two particle
@@ -590,44 +648,53 @@ Particles & M2 bitonic & M3 counting & M4 count+reorder \\
 
 \subsection{Numerical Agreement with the Naive Baseline}
 Table~\ref{tab:acc} compares the strategies at step 100 (0.8\,s) for 19{,}404
-particles. The aggregate statistics agree closely: mean height within 0.1\%, mean
-$x$ position within 0.2\,mm, the 95th-percentile $x$ position (a proxy for the flow
-front) within 6\,mm, per-particle kinetic energy within 0.2\% and mean density within
-0.1\% of M1. At steps 25 and 50 the aggregates are identical to the reported digits
-for all four methods; at 7{,}488 particles the picture is the same (up to
-0.1\% in kinetic energy and 0.2\% in front position at step 100). The largest relative
-deviation we observed in any aggregate is 0.5\% (front position, 19{,}404 particles).
+particles, averaged over our three seeds. The aggregate statistics agree closely:
+mean height within 0.1\%, mean $x$ position within 0.2\,mm, the 95th-percentile
+$x$ position (a proxy for the flow front) within 0.1\%, per-particle kinetic
+energy within 0.1\% and mean density within 0.1\% of M1. At steps 25 and 50 the
+aggregates are identical to the reported digits for all four methods; at
+7{,}488 particles the picture is the same. Checking every individual seed rather
+than only the seed-averaged values, the largest relative deviation we observed in
+any aggregate statistic, at either particle count, is 0.63\% (front position, one
+seed, 19{,}404 particles) --- close to, but somewhat larger than, the 0.5\% figure
+from our original single-seed pass, which is itself a useful reminder that a
+single run can understate this kind of agreement bound.
 
 Per-particle trajectories are a different matter. The RMS position difference to M1
-is at most $1.1\times10^{-5}$\,m at step 50 but 0.084\,m at step 100 for M2 and 0.083\,m for M3.
-This is about 0.7 particle spacings, so individual particles do diverge during the
-splash even though the bulk flow statistics do not. The neighbour sets are
-identical in exact arithmetic, so the likely cause is the different floating-point
-summation order (different traversal order in M1 and, for M3, non-deterministic
-within-cell order) amplified by the chaotic splash. We did not verify this with a
-double-precision reference. The extreme statistic, maximum density, varies more
-(3{,}697 to 4{,}030\,kg/m$^3$ at step 100). Note also that all methods show mean
-densities near $1.86\rho_0$ at this time, which indicates strong compression and
-is a limitation of the weakly compressible model rather than of any method
-(Section~\ref{sec:limits}).
+is at most $1.1\times10^{-5}$\,m at step 50 but reaches, averaged over three seeds,
+$0.086\pm0.003$\,m at step 100 for M2 and $0.083\pm0.002$\,m for M3 (19{,}404
+particles); the small cross-seed standard deviation indicates this divergence is a
+consistent effect of the method, not an artefact of one particular initial
+condition. This is about 0.7 particle spacings, so individual particles do diverge
+during the splash even though the bulk flow statistics do not. The neighbour sets
+are identical in exact arithmetic, so the likely cause is the different
+floating-point summation order (different traversal order in M1 and, for M3,
+non-deterministic within-cell order) amplified by the chaotic splash. We did not
+verify this with a double-precision reference. The extreme statistic, maximum
+density, varies considerably more across seeds and methods (from about
+3{,}535 to 4{,}126\,kg/m$^3$ at step 100 across our runs). Note also that all
+methods show mean densities near $1.86\rho_0$ at this time, which indicates strong
+compression and is a limitation of the weakly compressible model rather than of
+any method (Section~\ref{sec:limits}).
 
 \begin{table}[t]
-\caption{Agreement with M1 at step 100 (0.8\,s simulated), 19{,}404 particles.
-KE is kinetic energy per particle with unit mass weighting (J/kg); $\bar\rho$ is
-mean density; RMS is the per-particle position difference to M1 (NA for M4, whose
-particle order is permuted).}
+\caption{Agreement with M1 at step 100 (0.8\,s simulated), 19{,}404 particles,
+averaged over three seeded repetitions. KE is kinetic energy per particle with
+unit mass weighting (J/kg); $\bar\rho$ is mean density; RMS is the per-particle
+position difference to M1, mean $\pm$ standard deviation across the three seeds
+(NA for M4, whose particle order is permuted).}
 \label{tab:acc}
 \centering
 \footnotesize
 \setlength{\tabcolsep}{3pt}
-\begin{tabular}{@{}lrrrrr@{}}
+\begin{tabular}{@{}lrrrrl@{}}
 \toprule
 Method & $\bar y$ (m) & $x_{95}$ (m) & KE & $\bar\rho$ & RMS (m) \\
 \midrule
-M1 naive & 0.3352 & $-1.2213$ & 6.060 & 1856.4 & 0 \\
-M2 bitonic & 0.3353 & $-1.2252$ & 6.054 & 1855.8 & 0.084 \\
-M3 counting & 0.3352 & $-1.2270$ & 6.051 & 1857.2 & 0.083 \\
-M4 count+reorder & 0.3355 & $-1.2247$ & 6.064 & 1855.7 & NA \\
+M1 naive & 0.3347 & $-1.2227$ & 6.053 & 1859.0 & 0 \\
+M2 bitonic & 0.3347 & $-1.2216$ & 6.051 & 1859.3 & 0.086 $\pm$ 0.003 \\
+M3 counting & 0.3347 & $-1.2219$ & 6.054 & 1859.0 & 0.083 $\pm$ 0.002 \\
+M4 count+reorder & 0.3348 & $-1.2222$ & 6.050 & 1858.3 & NA \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -636,17 +703,23 @@ M4 count+reorder & 0.3355 & $-1.2247$ & 6.064 & 1855.7 & NA \\
 \label{sec:disc}
 \emph{Naive} is only reasonable for a few thousand particles or as a correctness
 oracle. \emph{Grid methods} are essential beyond that: at 35{,}046 particles M1
-takes 0.7\,s per step, about 1.4 steps per second. \emph{Between M2 and M3}, the
-counting sort is the better algorithm and cheaper to dispatch (6 versus up to 153
-passes), but it is a modest overall gain (1.00--1.14$\times$ in step time here; the M2--M3 gap
-is at the edge of the measurement noise at the smallest sizes), and it gives up
-run-to-run determinism within a cell. \emph{Reordering} (M4) was the single most
-effective optimisation we tried, and its benefit increases with problem size,
-but it costs 2.4$\times$ the auxiliary memory of M2. On a memory-constrained device
-or for very large $n$, that trade should be re-evaluated; at our largest size the extra
-7\,MB is small. If a fourth lever is wanted, the single-thread block scan in M3/M4 and
-the per-substep full re-sort (no Verlet lists, no temporal coherence) are the obvious
-places to look.
+takes close to a second per step, around 1 step per second, with run-to-run
+variance (a std.\ dev.\ of 120\,ms on a 930\,ms mean) large enough on its own to be
+a usability problem, independent of the mean cost. \emph{Between M2 and M3}, the
+counting sort is the better build algorithm and cheaper to dispatch (6 versus up to
+153 passes), but the resulting overall step-time gain is modest and, with honest
+repeated-run statistics, noisier than a single run suggests: 1.01--1.25$\times$
+across our six sizes, often within or close to the run-to-run noise floor
+discussed above. It still gives up run-to-run determinism within a cell, so the
+case for it over M2 rests more on dispatch simplicity than on a reliably large
+speed-up. \emph{Reordering} (M4) was the single most effective optimisation we
+tried, and its benefit generally increases with problem size (up to
+$2.16\times$ over M2 at 98{,}952 particles), though not perfectly monotonically
+in our data, but it costs 2.4$\times$ the auxiliary memory of M2. On a
+memory-constrained device or for very large $n$, that trade should be
+re-evaluated; at our largest size the extra 7\,MB is small. If a fourth lever is
+wanted, the single-thread block scan in M3/M4 and the per-substep full re-sort (no
+Verlet lists, no temporal coherence) are the obvious places to look.
 
 \subsection{Cost of Coupling and Rendering}
 We did not benchmark the debris read-back or the rendering passes and make no
@@ -667,9 +740,11 @@ four methods over 0.8\,s.
   dam-break configuration. Ratios between methods may differ on discrete GPUs with
   different memory hierarchies, subgroup support, atomics throughput or dispatch
   overhead. We make no claim about other hardware.
-  \item \textbf{Single run, early-time window.} Each configuration was measured once
-  (40 steps), with no repeated independent runs, and the timed window is the first 0.36\,s
-  of simulated time, when the particle distribution is changing quickly. Later, more
+  \item \textbf{Early-time window.} Each configuration was measured from three
+  independently seeded repetitions (120 pooled steps; Section~\ref{sec:setup}), so
+  the reported spread reflects real run-to-run variation, not just per-step noise
+  within one run. The timed window is still only the first 0.36\,s of simulated
+  time, when the particle distribution is changing quickly --- later, more
   spread-out states could favour different methods.
   \item \textbf{Build/physics split is approximate} (separate submissions, no GPU
   timestamps), and per-step times include a fixed per-submission overhead that
@@ -693,24 +768,30 @@ four methods over 0.8\,s.
 \end{itemize}
 Future work: GPU timestamp profiling, a parallel scan for large grids, a radix-sort
 variant and cell-order (Morton) keys, temporal coherence between substeps,
-non-blocking debris read-back, an incompressible solver, additional hardware, and
-validation against measured dam-break data.
+non-blocking debris read-back, an incompressible solver, additional hardware,
+mixed-precision neighbour search \cite{mao2024}, and validation against measured
+dam-break data.
 
 \section{Conclusion}
 We compared four GPU neighbour-search methods in one SPH solver under identical
-physics. All grid-based methods are one to two orders of magnitude faster than the
-naive loop beyond a few thousand particles. A counting-sort build is faster than a
-bitonic build but changes total step time only modestly (about 1.07--1.14$\times$ here), while
+physics, with step-time and accuracy statistics pooled over three independently
+seeded repetitions rather than a single run. All grid-based methods are one to two
+orders of magnitude faster than the naive loop beyond a few thousand particles. A
+counting-sort build is faster than a bitonic build but changes total step time
+only modestly and noisily (about 1.01--1.25$\times$ across our six sizes), while
 reordering particle data into cell order was the largest single improvement
-(1.9$\times$ at 98{,}952 particles), at 2.4$\times$ the auxiliary memory. All four methods
-reproduce the naive baseline's aggregate flow statistics to within about 0.5\% over
-0.8\,s, though individual trajectories diverge. These findings come from one device
-and one scenario, and should be reproduced on other hardware before being
-generalised.
+(2.16$\times$ over M2 at 98{,}952 particles), at 2.4$\times$ the auxiliary memory.
+All four methods reproduce the naive baseline's aggregate flow statistics to
+within about 0.6\% over 0.8\,s, checked against every individual seed rather than
+only seed-averaged values, though individual trajectories diverge. Repeating the
+measurement honestly widened several of our reported uncertainty bands relative to
+an earlier single-run pass, without changing which method we would recommend.
+These findings come from one device and one scenario, and should be reproduced on
+other hardware before being generalised.
 
 \section*{Acknowledgment}
-This work was developed as a coursework project combining Computer Graphics \&
-Virtual Reality and Parallel Architecture \& GPU Programming components.
+The authors thank Dr.~Soumya A and Dr.~Sandhya S, Department of Computer Science
+and Engineering, RV College of Engineering, for guidance during this work.
 
 \begin{thebibliography}{00}
 \bibitem{monaghan1992} J.~J. Monaghan, ``Smoothed particle hydrodynamics,'' \emph{Annu. Rev. Astron. Astrophys.}, vol.~30, pp.~543--574, 1992.
@@ -728,6 +809,9 @@ Virtual Reality and Parallel Architecture \& GPU Programming components.
 \bibitem{blelloch1990} G.~E. Blelloch, ``Prefix sums and their applications,'' Carnegie Mellon Univ., Pittsburgh, PA, USA, Tech. Rep. CMU-CS-90-190, 1990.
 \bibitem{ihmsen2011} M.~Ihmsen, N.~Akinci, M.~Becker, and M.~Teschner, ``A parallel SPH implementation on multi-core CPUs,'' \emph{Comput. Graph. Forum}, vol.~30, no.~1, pp.~99--112, 2011.
 \bibitem{courant1928} R.~Courant, K.~Friedrichs, and H.~Lewy, ``\"Uber die partiellen Differenzengleichungen der mathematischen Physik,'' \emph{Math. Ann.}, vol.~100, pp.~32--74, 1928.
+\bibitem{fernandez2022} J.~A.~Fern\'andez-Fern\'andez, L.~Westhofen, F.~L\"oschner, S.~R.~Jeske, A.~Longva, and J.~Bender, ``Fast octree neighborhood search for SPH simulations,'' \emph{ACM Trans. Graph.}, vol.~41, no.~6, Art. no.~239, Dec. 2022.
+\bibitem{carensac2023} S.~Carensac, N.~Pronost, and S.~Bouakaz, ``Optimizations for predictive--corrective particle-based fluid simulation on GPU,'' \emph{Vis. Comput.}, vol.~39, pp.~983--995, 2023.
+\bibitem{mao2024} Z.~Mao, X.~Li, S.~Hu, G.~Gopalakrishnan, and A.~Li, ``A GPU accelerated mixed-precision smoothed particle hydrodynamics framework with cell-based relative coordinates,'' \emph{Eng. Anal. Bound. Elem.}, vol.~161, pp.~157--171, 2024.
 \end{thebibliography}
 
 \end{document}

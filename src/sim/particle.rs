@@ -31,6 +31,12 @@ pub struct DamBreakConfig {
     pub width_frac: f32,
     /// Dam block height as a fraction of the domain's Y extent.
     pub height_frac: f32,
+    /// RNG seed for the initial particle jitter. Fixed per comparison run
+    /// (all four neighbor-search strategies see the identical initial
+    /// state), but varied *across* independent repetitions in the
+    /// multi-seed benchmark/accuracy sweep (`src/bench.rs`) to get real
+    /// run-to-run variance instead of only within-run step-to-step noise.
+    pub seed: u64,
 }
 
 impl Default for DamBreakConfig {
@@ -39,6 +45,7 @@ impl Default for DamBreakConfig {
             spacing: 0.12,
             width_frac: 0.22,
             height_frac: 0.45,
+            seed: 42,
         }
     }
 }
@@ -48,9 +55,10 @@ impl Default for DamBreakConfig {
 /// in the dam-break scenario. Returns the generated particles; `params` is
 /// updated in-place with the resulting exact particle count.
 pub fn init_dam_break(params: &mut SimParams, config: &DamBreakConfig) -> Vec<Particle> {
-    // Fixed seed: identical initial conditions for every run, which the
-    // multi-strategy benchmark/accuracy comparison relies on.
-    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+    // `config.seed` is fixed across the four neighbor-search strategies
+    // within one comparison (identical initial state), but varied across
+    // independent repetitions by the multi-seed benchmark sweep.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(config.seed);
     let spacing = config.spacing;
 
     let [min_x, min_y, min_z] = params.domain_min;
